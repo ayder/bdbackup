@@ -41,8 +41,8 @@ def write_config(tmp_path, job_lines, *, base=BASE, extra=""):
     return path
 
 
-def invoke(*args):
-    return CliRunner().invoke(main, [str(a) for a in args])
+def invoke(*args, input=None):
+    return CliRunner().invoke(main, [str(a) for a in args], input=input)
 
 
 def recipients(*values):

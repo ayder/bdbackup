@@ -57,20 +57,22 @@ class _Unverified(BackupError):
 
 def restore_record(
     record: BackupRecord, destination: Path, *, encrypt_key_file: Path | None = None,
-    history: History | None = None, on_source: Callable[[Path], None] | None = None,
+    identity: Path | None = None, history: History | None = None,
+    on_source: Callable[[Path], None] | None = None,
 ) -> Path:
     """Restore a record; a unit GFS manages is restored from its current location.
 
     Every member used is verified against its ledger checksum first, and the first location
     that verifies is used (spec 2 §3.3, D7). ``on_source`` receives the path restored from,
-    once, before anything is written.
+    once, before anything is written. A file backup encrypted with age is checked as the
+    ciphertext it is, then decrypted with ``identity``.
     """
     known = store.places(history) if history is not None else {}
     if record.id not in known:
         if not record.available:
             raise BackupError("Backup is unsuccessful, missing, or has been replaced/modified")
         return _restore(record, Path(record.path), None, destination, encrypt_key_file,
-                        on_source, lambda: record.available, None)
+                        on_source, lambda: record.available, None, identity)
     if not known[record.id]:
         raise BackupError("Backup is unsuccessful, missing, or has been replaced/modified")
     unit = Path(record.unit)
@@ -86,7 +88,7 @@ def restore_record(
         try:
             return _restore(record, place.member, place.unit.parent, destination,
                             encrypt_key_file, on_source, partial(store.place_available, place),
-                            partial(_verify, place.unit, members))
+                            partial(_verify, place.unit, members), identity)
         except _Unverified as exc:
             reasons.append(f"{place.member}: {exc}")
     raise BackupError("No location of this backup verifies: " + "; ".join(reasons))
@@ -112,6 +114,7 @@ def _restore(
     record: BackupRecord, source: Path, backup_root: Path | None, destination: Path,
     encrypt_key_file: Path | None, on_source: Callable[[Path], None] | None,
     still_available: Callable[[], bool], verify: Callable[[list[Path]], None] | None,
+    identity: Path | None,
 ) -> Path:
     # Do not resolve the final component: a dangling destination symlink must be rejected.
     destination = destination.expanduser().absolute()
@@ -121,6 +124,9 @@ def _restore(
     kind = info.get("kind")
     if kind not in {"xtrabackup", "file", "mysqldump", "pgbackrest", "pbm"}:
         raise BackupError(f"History restore is not supported for engine {record.backup_type!r}")
+    age = info.get("encryption") == "age"
+    if age and identity is None:
+        raise BackupError("Backup is encrypted with age; an identity file is required")
     if kind == "xtrabackup":
         backend = XtraBackup(
             # A moved date directory keeps its siblings' layout, so its parent is the root.
@@ -146,7 +152,7 @@ def _restore(
     destination.mkdir(parents=True, mode=0o700)
     try:
         if kind in {"file", "pgbackrest", "pbm"}:
-            FileBackup.restore_archive(source, destination)
+            FileBackup.restore_archive(source, destination, identity=identity if age else None)
         else:
             sql = destination / "backup.sql"
             with gzip.open(source, "rb") as archive, sql.open("xb") as output:
