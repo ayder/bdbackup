@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
-from bdbackup.age import check_header, check_settings, encrypt_to
+from bdbackup.age import check_header, check_settings, decrypt_to, encrypt_to
 from bdbackup.backends import BackupError, BackupResult
 from bdbackup.templates import build_matcher, resolve_patterns
 from bdbackup.utils import process_lock, today_stamp
@@ -352,11 +352,31 @@ class FileBackup:
     def restore_archive(
         cls, archive: str | Path, extract_dir: str | Path, identity: Path | None = None
     ) -> Path:
-        """Restore safe files, directories and contained links on every supported Python."""
+        """Restore safe files, directories and contained links on every supported Python.
+
+        With an ``identity`` the archive is age-encrypted. It is decrypted to a hidden 0600
+        file next to the destination, and only after age succeeds, which means the whole stream
+        authenticated, is that file extracted. The file is removed whatever happens.
+        """
+        source = Path(archive).expanduser()
         dest = Path(extract_dir).expanduser()
+        if identity is None:
+            return cls._extract(source, dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tar.tmp", dir=dest.parent)
+        os.close(fd)
+        plain = Path(name)
+        try:
+            decrypt_to(source, plain, identity)
+            return cls._extract(plain, dest)
+        finally:
+            plain.unlink(missing_ok=True)
+
+    @classmethod
+    def _extract(cls, archive: Path, dest: Path) -> Path:
         dest.mkdir(parents=True, exist_ok=True)
         try:
-            with tarfile.open(Path(archive).expanduser(), "r:*") as tar:
+            with tarfile.open(archive, "r:*") as tar:
                 # extractall restores directory metadata after its children.
                 tar.extractall(dest, filter=cls._restore_filter)  # noqa: S202
         except (tarfile.TarError, OSError, EOFError) as exc:

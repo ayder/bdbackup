@@ -108,5 +108,35 @@ def check_header(path: Path, recipients: int) -> None:
         raise ValueError("no encrypted data follows the header")
 
 
+def decrypt_argv(identity: Path, source: Path, target: Path) -> list[str]:
+    """The command that decrypts ``source`` to ``target``; the source is absolute so that a name
+    starting with a dash is never read as an option."""
+    return ["age", "--decrypt", "-i", str(identity), "-o", str(target), str(source.absolute())]
+
+
+def decrypt_to(source: Path, target: Path, identity: Path) -> None:
+    """Run age on ``source``. Its stdin and stderr are the terminal's, not captured.
+
+    An identity protected by a passphrase is asked for on the terminal; capturing stderr would
+    hide the prompt and the restore would look hung. Its own message says why it failed, so
+    the error here only points at it. ``target`` holds the plaintext only if age exits 0: age
+    streams, and a wrong key, tampering or truncation can leave part of it behind.
+    """
+    try:
+        completed = subprocess.run(  # noqa: S603
+            decrypt_argv(identity, source, target), check=False,
+        )
+    except OSError as exc:
+        raise BackupError(
+            f"Cannot run age: {exc.strerror or exc}. Install age and put it in PATH"
+        ) from None
+    if completed.returncode:
+        raise BackupError(
+            f"age could not decrypt {source} (exit {completed.returncode}); see its message above"
+        )
+
+
 def has_magic(path: Path) -> bool:
-    return False
+    """Whether the file starts with the age version line. The name says nothing about it."""
+    with Path(path).open("rb") as stream:
+        return stream.read(len(VERSION_LINE)) == VERSION_LINE
