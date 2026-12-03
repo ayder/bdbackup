@@ -1,24 +1,29 @@
 """Encrypting file-job archives to age recipients (spec 19): settings, names, flow, history."""
 
 import hashlib
+import io
 import json
 import logging
 import stat
 import subprocess
 import tarfile
+from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
 from bdbackup.age import has_magic
-from bdbackup.backends import BackupError
+from bdbackup.backends import BackupError, BackupResult
 from bdbackup.cli import main
 from bdbackup.config import Config, ConfigError
 from bdbackup.filebackup import FileBackup
 from bdbackup.history import History
+from bdbackup.recovery import restore_record
 from tests.age_fake import MAGIC, OTHER_RECIPIENT, RECIPIENT, AgeFake, identity_for
 from tests.ssh_copy_fake import Remote
+from tests.test_gfs_run import Env, corrupt_in_place
 
 JOB = "notes"
 BASE = (
@@ -551,3 +556,250 @@ def test_age_data_is_recognised_by_its_first_bytes_never_by_the_file_name(tmp_pa
 
     assert has_magic(encrypted) is True
     assert [has_magic(path) for path in (plain, empty, short)] == [False, False, False]
+
+
+@pytest.fixture
+def recorded(tmp_path, stamped, age):
+    """A history holding one run of an encrypted job, and an identity file for its first key."""
+    config = write_config(tmp_path, ENCRYPTED, base=HISTORY)
+    assert invoke("run", "-c", config, "-j", JOB).exit_code == 0
+    identity = tmp_path / "identity.txt"
+    identity.write_text(identity_for(RECIPIENT))
+    return SimpleNamespace(
+        config=config, identity=identity, out=tmp_path / "restored",
+        published=tmp_path / "out" / f"notes-{STAMP}.tar.gz.age",
+    )
+
+
+def decrypt_calls(age):
+    return [argv for argv in age.calls if "--decrypt" in argv]
+
+
+def test_history_restore_decrypts_with_the_identity_file(tmp_path, age, recorded):
+    result = invoke(
+        "restore", "-c", recorded.config, "--backup-id", 1, "--yes", "-d", recorded.out,
+        "--identity-file", recorded.identity,
+    )
+    assert result.exit_code == 0, result.output
+    assert (recorded.out / "data").read_text() == "data"
+    assert f"Restored to: {recorded.out}" in result.output
+    argv, = decrypt_calls(age)
+    assert argv[:4] == ["age", "--decrypt", "-i", str(recorded.identity)]
+    assert argv[-1] == str(recorded.published.resolve())
+
+
+@pytest.mark.parametrize("chosen", ["explicit-id", "prompted"])
+def test_history_restore_without_an_identity_fails_before_any_further_prompt(
+    age, recorded, chosen
+):
+    args = ["--backup-id", 1] if chosen == "explicit-id" else []
+    result = invoke("restore", "-c", recorded.config, *args, input="1\n")
+    output = " ".join(result.output.split())
+    assert result.exit_code == 2, result.output
+    assert "--identity-file" in output
+    assert f"{RECIPIENT}, {OTHER_RECIPIENT}" in output, "the error lists the recipients"
+    assert ("Backup ID" in output) == (chosen == "prompted"), "only a missing id is prompted"
+    assert "Restore destination" not in output and "Restore this backup?" not in output
+    assert not decrypt_calls(age) and not recorded.out.exists()
+
+
+def test_history_restore_with_a_wrong_identity_removes_the_destination(tmp_path, age, recorded):
+    recorded.identity.write_text(identity_for("age1" + "q" * 58))
+    result = invoke(
+        "restore", "-c", recorded.config, "--backup-id", 1, "--yes", "-d", recorded.out,
+        "--identity-file", recorded.identity,
+    )
+    assert result.exit_code == 1, result.output
+    assert not recorded.out.exists(), "a failed restore leaves no destination, as today"
+    assert [name for name in listing(tmp_path) if name.endswith(".tmp")] == []
+
+
+def test_history_restore_refuses_the_other_options_key(tmp_path, age, recorded):
+    key = tmp_path / "key"
+    key.write_bytes(b"k" * 32)
+    result = invoke(
+        "restore", "-c", recorded.config, "--backup-id", 1, "--yes", "-d", recorded.out,
+        "--encrypt-key-file", key, "--identity-file", recorded.identity,
+    )
+    assert result.exit_code == 2, result.output
+    assert "--encrypt-key-file does not apply to backup 1" in " ".join(result.output.split())
+    assert "use --identity-file" in " ".join(result.output.split())
+    assert not decrypt_calls(age)
+
+
+def test_identity_file_is_refused_for_a_record_that_is_not_age_encrypted(tmp_path, stamped):
+    config = write_config(tmp_path, "timestamp=true\n", base=HISTORY)
+    assert invoke("run", "-c", config, "-j", JOB).exit_code == 0
+    identity = tmp_path / "identity.txt"
+    identity.write_text(identity_for(RECIPIENT))
+    out = tmp_path / "restored"
+    result = invoke(
+        "restore", "-c", config, "--backup-id", 1, "--yes", "-d", out, "--identity-file", identity,
+    )
+    assert result.exit_code == 2, result.output
+    assert "--identity-file does not apply to backup 1: it is not encrypted with age" in (
+        " ".join(result.output.split())
+    )
+    assert not out.exists()
+
+
+def test_identity_file_is_refused_for_an_xtrabackup_record_and_names_the_key_option(tmp_path):
+    root = tmp_path / "physical"
+    full = root / "2026-12-01" / "Full_20261201"
+    full.mkdir(parents=True)
+    config = tmp_path / "config.toml"
+    config.write_text('[history]\ndatabase="state/history.db"\n')
+    info = {"kind": "xtrabackup", "backup_root": str(root), "binary": "xtrabackup"}
+    History(Config(config).history).run(
+        "db", "xtrabackup-full", lambda: BackupResult(full, 1, True), info,
+    )
+    identity = tmp_path / "identity.txt"
+    identity.write_text(identity_for(RECIPIENT))
+    result = invoke(
+        "restore", "-c", config, "--backup-id", 1, "--yes", "-d", tmp_path / "out",
+        "--identity-file", identity,
+    )
+    assert result.exit_code == 2, result.output
+    assert "--identity-file does not apply to backup 1" in " ".join(result.output.split())
+    assert "--encrypt-key-file" in result.output
+
+
+def test_library_restore_of_an_age_record_without_an_identity_fails_before_the_destination(
+    tmp_path, age, recorded
+):
+    record = History(Config(recorded.config).history).records()[0]
+    with pytest.raises(BackupError, match="encrypted with age"):
+        restore_record(record, recorded.out)
+    assert not recorded.out.exists()
+
+
+def test_archive_restore_recognises_age_data_by_content_and_needs_the_identity(
+    tmp_path, age, recorded
+):
+    disguised = tmp_path / "copy.tar.gz"
+    disguised.write_bytes(recorded.published.read_bytes())
+    result = invoke("restore", "--archive", disguised, "-d", recorded.out)
+    assert result.exit_code == 2, result.output
+    assert "is encrypted with age" in " ".join(result.output.split())
+    assert "--identity-file" in result.output
+    assert not recorded.out.exists() and not decrypt_calls(age)
+
+    result = invoke(
+        "restore", "--archive", disguised, "-d", recorded.out, "--identity-file", recorded.identity
+    )
+    assert result.exit_code == 0, result.output
+    assert (recorded.out / "data").read_text() == "data"
+    assert decrypt_calls(age)[0][-1] == str(disguised)
+
+
+def test_archive_restore_refuses_an_identity_for_a_plain_tar_whatever_its_name(
+    tmp_path, age, recorded
+):
+    plain = tmp_path / "plain.tar.age"
+    with tarfile.open(plain, "w") as tar:
+        tar.add(tmp_path / "input" / "data", arcname="data")
+    result = invoke(
+        "restore", "--archive", plain, "-d", recorded.out, "--identity-file", recorded.identity
+    )
+    assert result.exit_code == 2, result.output
+    assert "--identity-file does not apply to" in " ".join(result.output.split())
+    assert "not encrypted with age" in " ".join(result.output.split())
+    assert not recorded.out.exists() and not decrypt_calls(age)
+
+    plain_restore = invoke("restore", "--archive", plain, "-d", recorded.out)
+    assert plain_restore.exit_code == 0, plain_restore.output
+    assert (recorded.out / "data").read_text() == "data", "plain tars restore as before"
+
+
+def test_archive_restore_with_a_wrong_identity_extracts_nothing(tmp_path, age, recorded):
+    recorded.identity.write_text(identity_for("age1" + "q" * 58))
+    result = invoke(
+        "restore", "--archive", recorded.published, "-d", recorded.out,
+        "--identity-file", recorded.identity,
+    )
+    assert result.exit_code == 1, result.output
+    assert not recorded.out.exists()
+
+
+RESTORE_RULES = {
+    "identity-with-backup": (
+        ["--backup", "B", "--root", "B", "-d", "D", "--identity-file", "I"],
+        "--identity-file does not apply to --backup; use --encrypt-key-file",
+    ),
+    "key-with-archive": (
+        ["--archive", "A", "--encrypt-key-file", "K", "-d", "D"],
+        "--encrypt-key-file does not apply to --archive; use --identity-file",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", RESTORE_RULES)
+def test_each_restore_key_option_is_refused_where_it_does_not_apply(tmp_path, case):
+    (tmp_path / "physical").mkdir()
+    (tmp_path / "A.tar").write_bytes(b"")
+    for name in ("key", "identity"):
+        (tmp_path / name).write_text("x")
+    paths = {
+        "A": tmp_path / "A.tar", "B": tmp_path / "physical", "D": tmp_path / "out",
+        "K": tmp_path / "key", "I": tmp_path / "identity",
+    }
+    args, message = RESTORE_RULES[case]
+    result = invoke("restore", *[paths.get(arg, arg) for arg in args])
+    assert result.exit_code == 2, result.output
+    assert message in " ".join(result.output.split())
+    assert not (tmp_path / "out").exists()
+
+
+def test_identity_file_must_exist(tmp_path):
+    archive = tmp_path / "a.tar"
+    archive.write_bytes(b"")
+    result = invoke("restore", "--archive", archive, "--identity-file", tmp_path / "missing")
+    assert result.exit_code == 2, result.output
+    assert "--identity-file" in result.output and "does not exist" in result.output
+
+
+def test_a_gfs_moved_age_record_is_checked_against_its_ledger_checksum_before_decryption(
+    tmp_path, monkeypatch, caplog
+):
+    env = Env(tmp_path)
+    fake = AgeFake()
+    plain = tmp_path / "plain.tar"
+    with tarfile.open(plain, "w") as tar:
+        member = tarfile.TarInfo("hello")
+        member.size = 10
+        tar.addfile(member, io.BytesIO(b"recover me"))
+    unit = env.root / "BACKUP" / "files" / "a.tar.gz.age"
+    unit.parent.mkdir(parents=True)
+    fake(["age", "--encrypt", "-r", RECIPIENT, "-o", str(unit), str(plain)])
+    info = {"kind": "file", "encryption": "age", "recipients": [RECIPIENT]}
+    env._record(unit, info, "files", date.today() - timedelta(days=7), "file")
+    env.file_unit("b.tar.gz", days_ago=0)
+    assert env.run_cli().exit_code == 0
+    moved = env.abs("NFS/daily/files/a.tar.gz.age")
+    assert moved.exists() and not unit.exists(), "GFS moved the unit"
+    record_id = env.query("SELECT id FROM backup_runs WHERE path=?", str(unit.resolve()))[0][0]
+    identity = tmp_path / "identity.txt"
+    identity.write_text(identity_for(RECIPIENT))
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    out = tmp_path / "out"
+    result = invoke(
+        "restore", "--config", env.config_path, "--backup-id", record_id, "--yes", "-d", out,
+        "--identity-file", identity,
+    )
+    assert result.exit_code == 0, result.output
+    assert (out / "hello").read_text() == "recover me"
+    assert f"Backup: {moved}" in result.output
+    assert decrypt_calls(fake)[-1][-1] == str(moved)
+
+    corrupt_in_place(moved)
+    calls = len(decrypt_calls(fake))
+    out2 = tmp_path / "out2"
+    result = invoke(
+        "restore", "--config", env.config_path, "--backup-id", record_id, "--yes", "-d", out2,
+        "--identity-file", identity,
+    )
+    assert result.exit_code == 1, result.output
+    assert "checksum mismatch" in caplog.text
+    assert len(decrypt_calls(fake)) == calls, "age never sees a ciphertext that fails its checksum"
+    assert not out2.exists()

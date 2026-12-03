@@ -558,6 +558,8 @@ def _echo_restore_command(directory: Path) -> None:
                                "default: xtrabackup.")
 @click.option("--encrypt-key-file", type=click.Path(dir_okay=False, path_type=Path),
               help="Key file for an encrypted physical backup; overrides the one in history.")
+@click.option("--identity-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="age identity file for an age-encrypted file backup.")
 def restore(
     config_path: Path | None,
     backup_id: int | None,
@@ -569,6 +571,7 @@ def restore(
     root: Path | None,
     binary: str | None,
     encrypt_key_file: Path | None,
+    identity_file: Path | None,
 ) -> int:
     """Restore a backup from history, a tar archive, or a physical backup directory."""
     mode = _restore_mode(config_path, backup_id, job, yes, dst, archive, backup, root, binary,
