@@ -105,11 +105,11 @@ SETTING_CASES = {
     ),
     "post-quantum": (
         "encrypt=true\n" + recipients(PQ),
-        f"age_recipients entry {PQ[:20] + '…'!r} {PQ_REFUSAL}",
+        f"age_recipients entry {PQ[:20] + '...'!r} {PQ_REFUSAL}",
     ),
     "post-quantum-after-a-classic-key": (
         "encrypt=true\n" + recipients(RECIPIENT, PQ),
-        f"age_recipients entry {PQ[:20] + '…'!r} {PQ_REFUSAL}",
+        f"age_recipients entry {PQ[:20] + '...'!r} {PQ_REFUSAL}",
     ),
     "post-quantum-prefix-only": (
         "encrypt=true\n" + recipients("age1pq1abc"),
@@ -137,7 +137,8 @@ def test_a_post_quantum_recipient_is_refused_without_echoing_the_whole_key(tmp_p
     config = write_config(tmp_path, "encrypt=true\n" + recipients(PQ))
     result = invoke("run", "-c", config, "-j", JOB)
     assert result.exit_code == 1, result.output
-    assert f"Job {JOB!r} failed: age_recipients entry {PQ[:20] + '…'!r} {PQ_REFUSAL}" in caplog.text
+    shown = PQ[:20] + "..."
+    assert f"Job {JOB!r} failed: age_recipients entry {shown!r} {PQ_REFUSAL}" in caplog.text
     assert PQ not in caplog.text and PQ not in result.output, "a 1959 character key is not echoed"
     assert not (tmp_path / "out").exists() or not [
         p for p in (tmp_path / "out").iterdir() if not p.name.endswith(".lock")

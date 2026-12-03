@@ -13,6 +13,7 @@ from bdbackup.backends import BackupError
 # An age X25519 recipient: bech32 with the human-readable part "age", lower case.
 RECIPIENT = re.compile(r"age1[02-9ac-hj-np-z]{58}")
 
+_POST_QUANTUM = "age1pq1"
 VERSION_LINE = b"age-encryption.org/v1\n"
 _X25519_STANZA = b"-> X25519 "
 _MAC_LINE = b"--- "
@@ -42,6 +43,14 @@ def check_settings(encrypt: object, recipients: Iterable[str] | None) -> tuple[s
         raise ValueError("age_recipients must not be empty")
     seen: set[str] = set()
     for value in recipients:
+        if value.startswith(_POST_QUANTUM):
+            # age 1.3 and newer make these by default. The 1959 character key is not echoed.
+            shown = value if len(value) <= 20 else value[:20] + "..."
+            raise ValueError(
+                f"age_recipients entry {shown!r} is a post-quantum age key. "
+                "Post-quantum age keys are not supported yet; "
+                "age-keygen -pq=false makes a classic X25519 key"
+            )
         if not RECIPIENT.fullmatch(value):
             raise ValueError(
                 f"age_recipients entry {value!r} is not an age X25519 recipient "
