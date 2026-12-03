@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
-from bdbackup.age import check_settings
+from bdbackup.age import check_header, check_settings, encrypt_to
 from bdbackup.backends import BackupError, BackupResult
 from bdbackup.templates import build_matcher, resolve_patterns
 from bdbackup.utils import process_lock, today_stamp
@@ -58,6 +58,7 @@ class FileBackup:
         )
         self.tar: tarfile.TarFile | None = None
         self._pending: Path | None = None
+        self._pending_age: Path | None = None
         self._lock = None
         self._expected: list[str] = []
         self.logger = logging.getLogger("bdbackup.file")
@@ -102,13 +103,9 @@ class FileBackup:
         lock.__enter__()
         self._lock = lock
         try:
-            fd, name = tempfile.mkstemp(
-                prefix=f".{self.tar_filename.name}.",
-                suffix=".tmp",
-                dir=self.tar_filename.parent,
-            )
-            os.close(fd)
-            self._pending = Path(name)
+            # The staging tar is plaintext, so it is not named like the ciphertext it becomes.
+            plain = self.tar_filename.name.removesuffix(".age") if self.encrypt else None
+            self._pending = self._stage(plain or self.tar_filename.name)
             self._expected = []
             self.tar = tarfile.open(
                 self._pending,
@@ -119,6 +116,27 @@ class FileBackup:
         except BaseException:
             self.close_archive(publish=False)
             raise
+
+    def _stage(self, name: str) -> Path:
+        """Create an empty hidden 0600 staging file next to the destination."""
+        fd, staged = tempfile.mkstemp(
+            prefix=f".{name}.", suffix=".tmp", dir=self.tar_filename.parent
+        )
+        os.close(fd)
+        return Path(staged)
+
+    def _encrypt_pending(self) -> Path:
+        """Encrypt the verified staging tar to a second staging file and check what age wrote."""
+        self._pending_age = self._stage(self.tar_filename.name)
+        encrypt_to(self._pending, self._pending_age, self.age_recipients)
+        os.chmod(self._pending_age, 0o600)
+        try:
+            check_header(self._pending_age, len(self.age_recipients))
+        except ValueError as exc:
+            raise BackupError(f"age wrote an invalid archive: {exc}") from None
+        with self._pending_age.open("rb") as stream:
+            os.fsync(stream.fileno())
+        return self._pending_age
 
     def close_archive(self, *, publish: bool = True) -> None:
         """Close, verify and publish; on any error discard only staging output."""
@@ -131,23 +149,33 @@ class FileBackup:
                 with tarfile.open(self._pending, "r:*") as archive:
                     if self._expected and archive.getnames() != self._expected:
                         raise BackupError("Archive members do not match the selected inputs")
-                with self._pending.open("rb") as stream:
-                    os.fsync(stream.fileno())
+                if self.encrypt:
+                    # Only the ciphertext is published: the plaintext tar is never renamed.
+                    publishing = self._encrypt_pending()
+                else:
+                    publishing = self._pending
+                    with self._pending.open("rb") as stream:
+                        os.fsync(stream.fileno())
                 # A stamped archive is never replaced. The destination lock is held here,
                 # so no other run of this destination can publish between check and rename.
                 if self.timestamp and self.tar_filename.exists():
                     raise BackupError(f"Archive already exists: {self.tar_filename}")
-                os.replace(self._pending, self.tar_filename)
+                os.replace(publishing, self.tar_filename)
         finally:
             self.tar = None
             try:
                 if self._pending is not None:
                     self._pending.unlink(missing_ok=True)
             finally:
-                self._pending = None
-                if self._lock is not None:
-                    self._lock.__exit__(None, None, None)
-                    self._lock = None
+                try:
+                    if self._pending_age is not None:
+                        self._pending_age.unlink(missing_ok=True)
+                finally:
+                    self._pending = None
+                    self._pending_age = None
+                    if self._lock is not None:
+                        self._lock.__exit__(None, None, None)
+                        self._lock = None
 
     def _match_roots(self) -> list[Path]:
         if self.chdir:

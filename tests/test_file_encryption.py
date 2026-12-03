@@ -261,7 +261,7 @@ def test_age_encrypts_a_verified_staging_tar_and_only_the_ciphertext_is_publishe
 
     assert result.path == published
     assert result.size_bytes == published.stat().st_size
-    assert listing(out) == ["notes.tar.gz.lock", published.name]
+    assert listing(out) == sorted(["notes.tar.gz.lock", published.name])
     assert stat.S_IMODE(published.stat().st_mode) == 0o600
     assert published.read_bytes().startswith(MAGIC)
     assert not tarfile.is_tarfile(published), "the published file is not a readable tar"
@@ -327,7 +327,7 @@ def test_every_failure_leaves_no_staging_file_and_publishes_nothing(
 
     assert len(age.calls) == age_calls
     expected = ["notes.tar.gz.lock"] + ([published.name] if case == "existing-stamped-name" else [])
-    assert listing(out) == expected, "no staging file may remain"
+    assert listing(out) == sorted(expected), "no staging file may remain"
     if case == "existing-stamped-name":
         assert published.read_bytes() == b"previous", "a stamped archive is never replaced"
 
