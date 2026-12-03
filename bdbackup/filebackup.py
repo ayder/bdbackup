@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
+from bdbackup.age import check_settings
 from bdbackup.backends import BackupError, BackupResult
 from bdbackup.templates import build_matcher, resolve_patterns
 from bdbackup.utils import process_lock, today_stamp
@@ -66,8 +67,8 @@ class FileBackup:
             raise ValueError("tar.zst requires Python 3.14 or newer; use tar or tar.gz")
         self.tar_opt, self.tar_ext = self.FORMATS[format]
         self.timestamp = timestamp
+        self.age_recipients = check_settings(encrypt, age_recipients)
         self.encrypt = encrypt
-        self.age_recipients = tuple(age_recipients or ())
         # One lock per destination, whether or not each run gets its own stamped name.
         self.lock_filename = Path(str(self.backup_dst) + self.tar_ext + ".lock")
         stamp = f"-{self._stamp()}" if timestamp else ""

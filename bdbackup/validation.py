@@ -274,7 +274,9 @@ def _settings(job: Job) -> None:
     integer_options = {"parallel", "compress_threads", "retention_days", "throttle", "port"}
     boolean_options = {"encrypt", "follow_symlinks", "timestamp"}
     string_options = {"user", "password", "host", "binary", "compress", "database", "format"}
-    list_options = {"options", "exclude", "exclude_pattern", "exclude_templates"}
+    list_options = {
+        "options", "exclude", "exclude_pattern", "exclude_templates", "age_recipients",
+    }
     for name, value in job.params.items():
         if name == "retention_days" and (type(value) is not int or value < 0):
             raise ValueError("retention_days must be an integer >= 0")
