@@ -19,7 +19,7 @@ Measured baselines before calling the gate.
 | Layer | What it runs | Environment | Where |
 |---|---|---|---|
 | `unit` | pytest tests of the package and the CLI (`click.testing.CliRunner`). Backup tools and database clients are never executed: physical backups use the `physical_runner` fixture (`tests/conftest.py`) through a patched `subprocess.run`; MySQL clients are patched as in `tests/test_helpers.py`. | `local-python` | `tests/` |
-| `integration` | Real servers and real backup tools in disposable, network-isolated Docker containers with synthetic data; a restore starts a server on the recovered data and checks rows; `bdbackup metrics` runs against a hard NFS mount whose server stops answering, a GFS run renames a unit within that mount (and copies one onto it), and the metrics file shows the share's capacity, ledger snapshot and drift. SSH copies run the candidate wheel against a loopback sshd and verify publication, permissions, refusal and interrupted-transfer recovery. PBM runs the candidate wheel against a real replica set, checks the archive and restores the rows. | `docker` | `scripts/integration_mysql.py`, `scripts/integration_physical.py`, `scripts/integration_pgbackrest.py`, `scripts/integration_nfs_outage.py`, `scripts/integration_ssh_copy.py`, `scripts/integration_pbm.py` |
+| `integration` | Real servers and real backup tools in disposable, network-isolated Docker containers with synthetic data; a restore starts a server on the recovered data and checks rows; `bdbackup metrics` runs against a hard NFS mount whose server stops answering, a GFS run renames a unit within that mount (and copies one onto it), and the metrics file shows the share's capacity, ledger snapshot and drift. SSH copies run the candidate wheel against a loopback sshd and verify publication, permissions, refusal and interrupted-transfer recovery; the `encrypted` case runs the real `age` on an age-encrypted file job (the server holds only the `.age` file, plain `age -d -i` decrypts a fetched copy, `restore --identity-file` works from history and with `--archive`, a wrong identity and damaged copies extract nothing, a GFS rotation moves the unit and a history restore still works, `--validate` fails for bad recipients). PBM runs the candidate wheel against a real replica set, checks the archive and restores the rows. | `docker` | `scripts/integration_mysql.py`, `scripts/integration_physical.py`, `scripts/integration_pgbackrest.py`, `scripts/integration_nfs_outage.py`, `scripts/integration_ssh_copy.py`, `scripts/integration_pbm.py` |
 
 - `local-python`: Python 3.12+, editable install `pip install -e '.[dev]'` in `.venv/`. CI runs
   Python 3.12, 3.13 and 3.14.
@@ -41,8 +41,10 @@ Measured baselines before calling the gate.
     iptables (Docker Desktop's VM has both), and serves and mounts NFS over loopback.
 
   - `bdbackup-ssh-copy:ubuntu-22.04` and `bdbackup-ssh-copy:ubuntu-24.04`, built
-    from the checkout's wheel with `scripts/docker/ssh-copy.Dockerfile`. Build
-    and run these commands in order:
+    from the checkout's wheel with `scripts/docker/ssh-copy.Dockerfile`. Each
+    image installs the distribution's `age` and `age-keygen` (1.0.0 on 22.04,
+    1.1.1 on 24.04) for the `encrypted` case, so images built before that case
+    existed must be rebuilt. Build and run these commands in order:
     ```sh
     .venv/bin/python scripts/integration_ssh_copy.py --build-probe-images
     .venv/bin/python scripts/integration_ssh_copy.py
@@ -51,7 +53,8 @@ Measured baselines before calling the gate.
     image's source fingerprint, which `--source-hash` prints, and runs the
     fixtures one at a time with `--network none`. The SSH server listens on
     loopback and uses keys generated inside the fixture. For one case, run
-    `.venv/bin/python scripts/integration_ssh_copy.py --ubuntu 24.04 --case checksum`.
+    `.venv/bin/python scripts/integration_ssh_copy.py --ubuntu 24.04 --case checksum`
+    (or `--case encrypted`).
     The `--help` output lists every case. The prerequisite probe is
     `.venv/bin/python scripts/integration_ssh_copy.py --probe all`.
 
