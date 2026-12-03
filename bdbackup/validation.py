@@ -179,12 +179,64 @@ def _file(report: Report, path: Path, label: str, *, write=False) -> None:
         report.add("OK", f"{label}: {path} is accessible.")
 
 
-def _binary(report: Report, name: str) -> None:
+def _binary(report: Report, name: str) -> bool:
     found = shutil.which(name)
     if found:
         report.add("OK", f"Executable: {found}")
     else:
         report.add("FAIL", f"Required executable {name!r} is missing or not executable in PATH.")
+    return bool(found)
+
+
+_AGE_TIMEOUT = 15
+_AGE_VERSION = re.compile(r"v?(\d+)\.(\d+)")
+
+
+def _probe_age(argv: list[str]) -> subprocess.CompletedProcess[str] | str:
+    """Run age with empty input and a timeout; a string says why it could not be run."""
+    try:
+        return subprocess.run(  # noqa: S603
+            argv, input="", capture_output=True, text=True, errors="replace",
+            timeout=_AGE_TIMEOUT, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"did not answer within {_AGE_TIMEOUT} seconds"
+    except OSError as exc:
+        return f"could not be run: {exc.strerror or exc}"
+
+
+def _age(report: Report, backend: FileBackup) -> None:
+    """The age executable, its version, and each recipient as the real tool parses it."""
+    if not _binary(report, "age"):
+        return
+    answer = _probe_age(["age", "--version"])
+    if isinstance(answer, str):
+        report.add("FAIL", f"age --version {answer}; the recipients were not checked.")
+        return
+    printed = " ".join((answer.stdout or answer.stderr).split())
+    found = _AGE_VERSION.match(printed)
+    if answer.returncode or found is None:
+        report.add(
+            "FAIL", f"Cannot read the age version from {printed!r}; 1.0 or newer is required."
+        )
+    elif int(found[1]) < 1:
+        report.add("FAIL", f"age version {printed} is older than 1.0; upgrade age.")
+    else:
+        report.add("OK", f"age version {printed} (1.0 or newer is required).")
+    for recipient in backend.age_recipients:
+        # The real tool checks the bech32 checksum; empty input is enough to encrypt.
+        answer = _probe_age(["age", "--encrypt", "-r", recipient, "-o", os.devnull])
+        if isinstance(answer, str):
+            report.add("FAIL", f"age recipient {recipient}: age {answer}.")
+        elif answer.returncode:
+            detail = " ".join(answer.stderr.split()) or "no message"
+            report.add(
+                "FAIL",
+                f"age recipient {recipient} is rejected by age (exit {answer.returncode}): "
+                f"{detail}",
+            )
+        else:
+            report.add("OK", f"age recipient {recipient} is accepted by age.")
 
 
 def _copy_executable(report: Report, tool: str) -> bool:
@@ -696,6 +748,8 @@ def validate_config(config: Config, jobs: list[Job]) -> tuple[list[str], bool]:
                     report.add(
                         "FAIL", "Archive destination conflicts with the SQLite history file."
                     )
+                if backend.encrypt:
+                    _age(report, backend)
                 if not backend.backup_paths:
                     report.add("FAIL", "File job needs a nonempty template_filename path list.")
                 # The walk stats each root first, and stops at one it cannot look at. Those roots
