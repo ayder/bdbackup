@@ -81,6 +81,19 @@ backup_dst = "/backup/files/daily"
 # daily.tar.gz; an existing name is never overwritten (default: false).
 # timestamp = true
 
+# Encrypt the archive to age public keys (default: false). The archive is
+# encrypted before it is published, so backup_dst, GFS stages and the SSH copy
+# hold only ciphertext, and the published name gains ".age". Needs the `age`
+# binary, 1.0 or newer, in PATH. Create the key pair on a trusted machine and
+# keep the identity (the private key) off this host:
+#   age-keygen -o backup-identity.txt
+# encrypt = true
+# One or more age X25519 recipients (age1..., lower case), each listed once.
+# Required with encrypt = true and refused without it. Add a second recipient
+# whose identity is kept offline. Recipients are public.
+# age_recipients = ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"]
+# Restore with: bdbackup restore ... --identity-file backup-identity.txt
+
 # Source for file jobs: the source path being backed up. Relative entries
 # in the template file, relative `exclude` entries, and relative
 # exclusion-template patterns (e.g. "tests/containers/*") are all resolved

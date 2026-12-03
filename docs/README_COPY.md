@@ -125,8 +125,11 @@ but cannot remove its temporary name stays `copied` and logs a warning with
 that path. Remove the stale temporary name by hand after confirming that
 no run is using it.
 
-SSH protects the archive in transit. bdbackup sends the archive as-is and
-relies on the server for encryption at rest. Remote retention, deletion of
+SSH protects the archive in transit. bdbackup sends the archive as it was
+published and relies on the server for encryption at rest, except for a file
+job with `encrypt = true`. That job sends only age ciphertext (`….tar.gz.age`),
+so the server never holds a readable archive; see
+[Encryption](README_FILE.md#encryption). Remote retention, deletion of
 published copies, and recovery from the SSH server are operator-managed.
 GFS stage paths refer to local or mounted filesystems.
 

@@ -582,7 +582,8 @@ def _echo_restore_command(directory: Path) -> None:
     help="Recovery directory; history mode suggests a new path when omitted.",
 )
 @click.option("--archive", type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              help="Restore this tar archive (no history needed).")
+              help="Restore this tar archive (no history needed); an age-encrypted one "
+                   "also needs --identity-file.")
 @click.option("--backup", type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Prepare this physical backup directory (needs --root).")
 @click.option("--root", type=click.Path(exists=True, file_okay=False, path_type=Path),
@@ -592,7 +593,8 @@ def _echo_restore_command(directory: Path) -> None:
 @click.option("--encrypt-key-file", type=click.Path(dir_okay=False, path_type=Path),
               help="Key file for an encrypted physical backup; overrides the one in history.")
 @click.option("--identity-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              help="age identity file for an age-encrypted file backup.")
+              help="age identity file for an age-encrypted file backup or archive, as for "
+                   "`age -i`; a passphrase-protected identity is asked for on the terminal.")
 def restore(
     config_path: Path | None,
     backup_id: int | None,

@@ -7,9 +7,9 @@ PostgreSQL, MongoDB and files on Linux and macOS. It takes MySQL and MariaDB
 backups with mysqldump, Percona XtraBackup and MariaDB Backup (full and
 incremental physical backups, compressed and optionally encrypted), exports
 pgBackRest fulls, takes and exports full MongoDB backups with Percona Backup for
-MongoDB (PBM), archives files and directories as tar, tar.gz or tar.zst, and
-rotates the results across storage stages with GFS (grandfather-father-son)
-retention. Every backup is verified before it is
+MongoDB (PBM), archives files and directories as tar, tar.gz or tar.zst
+(optionally encrypted to age recipients), and rotates the results across storage
+stages with GFS (grandfather-father-son) retention. Every backup is verified before it is
 published and recorded with a SHA-256 checksum in an SQLite backup history, from
 which a guided restore prepares a recovery copy. File, mysqldump, pgbackrest
 and pbm jobs can send their published archives to an SSH server with rsync or scp.
@@ -27,7 +27,8 @@ Jobs live in one TOML file and run from cron.
 - Take full logical or physical MongoDB backups and export each as one tar.
   [MongoDB backups with PBM](https://github.com/ayder/bdbackup/blob/master/docs/README_PBM.md)
 - [File and directory backups](https://github.com/ayder/bdbackup/blob/master/docs/README_FILE.md) as tar archives, with
-  gitignore-style exclusion templates.
+  gitignore-style exclusion templates, optionally [encrypted to age
+  recipients](https://github.com/ayder/bdbackup/blob/master/docs/README_FILE.md#encryption).
 - [GFS (grandfather-father-son) backup rotation](https://github.com/ayder/bdbackup/blob/master/docs/README_GFS.md): daily,
   weekly, monthly and yearly stages on local disks and NFS mounts, driven by a
   checksummed backup ledger.
@@ -46,7 +47,7 @@ Jobs live in one TOML file and run from cron.
 
 | Document | Covers |
 |---|---|
-| [File and directory backups with tar](https://github.com/ayder/bdbackup/blob/master/docs/README_FILE.md) | file jobs, template files, exclusion templates, restoring an archive |
+| [File and directory backups with tar](https://github.com/ayder/bdbackup/blob/master/docs/README_FILE.md) | file jobs, template files, age encryption, exclusion templates, restoring an archive |
 | [MySQL and MariaDB logical backups with mysqldump](https://github.com/ayder/bdbackup/blob/master/docs/README_MYSQLDUMP.md) | mysqldump jobs, credentials, default options |
 | [MySQL and MariaDB physical backups with Percona XtraBackup and MariaDB Backup](https://github.com/ayder/bdbackup/blob/master/docs/README_XTRABACKUP.md) | xtrabackup jobs, full and incremental backups, encryption, preparing a recovery copy, engine pruning |
 | [PostgreSQL pgBackRest backups: nightly fulls exported to a GFS stage](https://github.com/ayder/bdbackup/blob/master/docs/README_PGBACKREST.md) | pgbackrest jobs, taking fulls with archive-copy, the first stage, no new full and `max_full_age_hours`, restore and the printed pgBackRest command, the repository host lost, known limits |
@@ -62,7 +63,8 @@ Jobs live in one TOML file and run from cron.
 
 Python 3.12+ on POSIX systems (Linux/macOS); Windows is not supported.
 `tar` and `tar.gz` work on every supported Python; `tar.zst` requires Python 3.14
-with Zstandard support. Database binaries are separate system dependencies.
+with Zstandard support. Database binaries are separate system dependencies, and so
+is `age` (1.0 or newer) for encrypted file jobs: `brew install age` or `apt install age`.
 
 Every built-in backend verifies staging output before publishing it. A missing
 or unreadable file fails the backup and preserves the previous archive. A process
@@ -70,7 +72,9 @@ lock prevents concurrent writers to the same file destination or physical root.
 `--no-verify` skips the job's optional verification pass. For pgbackrest and
 pbm jobs this pass reads the temporary tar before publication.
 Verification checks archive readability or physical checkpoints; it does not
-replace testing a restore. File backups are not filesystem snapshots: quiesce
+replace testing a restore. An age-encrypted file job is verified by its age header
+only, because the host holds no identity: a full check is a restore with the
+identity. File backups are not filesystem snapshots: quiesce
 applications or back up snapshots when files can change during a run.
 
 Safe relative symlinks, hardlinks, empty directories and ordinary directory
@@ -109,8 +113,8 @@ pip install -e ".[dev]"
 bdbackup run      -c CONFIG -j JOB [--full | --incremental] [--no-verify] [--dry-run]
 bdbackup run      -c CONFIG --validate [-j JOB]
 bdbackup run      -c CONFIG -j GFS_JOB --initialize-structure
-bdbackup restore  -c CONFIG [--backup-id N] [--job JOB] [-y] [-d DIR] [--encrypt-key-file KEY]
-bdbackup restore  --archive ARCHIVE -d DIR
+bdbackup restore  -c CONFIG [--backup-id N] [--job JOB] [-y] [-d DIR] [--encrypt-key-file KEY] [--identity-file IDENTITY]
+bdbackup restore  --archive ARCHIVE -d DIR [--identity-file IDENTITY]
 bdbackup restore  --backup BACKUP --root ROOT -d DIR [--binary BINARY] [--encrypt-key-file KEY]
 bdbackup history  -c CONFIG [--job JOB] [--successful | --create-checksum]
 bdbackup metrics  -c CONFIG
@@ -255,7 +259,8 @@ bdbackup run -c /opt/dbs/config.toml --validate -j mysql-prod
 `--validate` cannot be combined with `--full`, `--incremental`, `--verify`,
 `--no-verify` or `--dry-run`. Run validation as the OS account that will run your cron jobs. It checks backend
 settings, required executables, destination access, SQLite/recovery directories,
-file-template sources, and encryption key requirements. Missing directories are
+file-template sources, and encryption key requirements. For an age-encrypted file job
+it also runs `age --version` and checks each recipient with `age`. Missing directories are
 reported with `mkdir -p` guidance and the required OS-user permissions. A missing
 directory that the backend can create under a writable parent is reported as
 creatable; validation does not create it.
@@ -401,6 +406,12 @@ the exact backup ID and use `--yes`:
 ```bash
 bdbackup restore -c config.toml --backup-id 12 --dst /restore/job-12 --yes
 ```
+
+An age-encrypted file backup also needs `--identity-file`, from history and with
+`--archive`. Without it the restore fails before any prompt, and where the option
+does not apply it is a usage error (exit 2). A wrong identity or damaged data fails
+with exit 1 and extracts nothing. See
+[Encryption](https://github.com/ayder/bdbackup/blob/master/docs/README_FILE.md#encryption).
 
 What a restore produces depends on the job type; see
 [file jobs](https://github.com/ayder/bdbackup/blob/master/docs/README_FILE.md#history-restore),

@@ -523,7 +523,8 @@ pgbackrest tars. It is documented, not fixed:
 - `bdbackup history` shows the units on the share as `unavailable`, and history
   restore refuses them. `bdbackup_history_units{state="unavailable"}` counts them in the
   metrics, so a remount is visible in monitoring (see
-  [Prometheus metrics](README_METRICS.md#history-units)). Restore a tar with `bdbackup restore --archive` and an
+  [Prometheus metrics](README_METRICS.md#history-units)). Restore a tar with `bdbackup restore --archive` (an
+  age-encrypted tar also needs `--identity-file`) and an
   xtrabackup directory with `bdbackup restore --backup`; for a pgBackRest tar,
   `--archive` also prints the restore command (see
   [the pgbackrest document](README_PGBACKREST.md#when-the-repository-host-is-lost)).

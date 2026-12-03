@@ -28,14 +28,19 @@ def section_between(text, start, end):
     return text[text.index(start):text.index(end)]
 
 
+def flat(text):
+    return " ".join(text.split())
+
+
 def paragraph(text, term):
-    return next(p for p in text.split("\n\n") if term in p)
+    """The paragraph holding ``term``, on one line (the documents wrap their text)."""
+    return flat(next(p for p in text.split("\n\n") if term in flat(p)))
 
 
 def test_file_guide_lists_the_keys_and_covers_the_encryption_workflow():
     for key in ("encrypt", "age_recipients"):
         assert re.search(rf"^\| `{key}` \|", FILE_GUIDE, re.M), f"the key table lacks {key}"
-    text = section(FILE_GUIDE, "Encryption")
+    text = flat(section(FILE_GUIDE, "Encryption"))
     for term in (
         "age-keygen",
         "encrypt = true",
@@ -118,5 +123,12 @@ def test_readme_names_age_as_a_dependency_and_explains_its_verification_and_rest
     assert "README_FILE.md#encryption" in README
     verified = paragraph(README, "`--no-verify` skips")
     assert "age header" in verified and "restore with the identity" in verified
-    assert "An age-encrypted file backup also needs `--identity-file`" in README
+    assert "An age-encrypted file backup also needs `--identity-file`" in flat(README)
     assert "`age --version`" in paragraph(README, "`--validate` cannot be combined")
+
+
+def test_restore_help_describes_the_identity_file_option():
+    result = CliRunner().invoke(main, ["restore", "--help"], terminal_width=200)
+    text = flat(result.output)
+    assert "--identity-file" in text and "age -i" in text and "passphrase" in text
+    assert "an age-encrypted one also needs --identity-file" in text
