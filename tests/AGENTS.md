@@ -196,4 +196,4 @@ here and commits it with the candidate before calling the gate; the gate agent n
 
 | Baseline | Kind | Current value | Runner | Measured at |
 |---|---|---|---|---|
-| Unit test count | inventory | 1540 passed | `.venv/bin/python -m pytest -q -p no:cacheprovider` | `4abc5cd` |
+| Unit test count | inventory | 1547 passed | `.venv/bin/python -m pytest -q -p no:cacheprovider` | `4b3db34` |
