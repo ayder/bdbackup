@@ -85,8 +85,10 @@ backup_dst = "/backup/files/daily"
 # encrypted before it is published, so backup_dst, GFS stages and the SSH copy
 # hold only ciphertext, and the published name gains ".age". Needs the `age`
 # binary, 1.0 or newer, in PATH. Create the key pair on a trusted machine and
-# keep the identity (the private key) off this host:
-#   age-keygen -o backup-identity.txt
+# keep the identity (the private key) off this host. age 1.3 and newer make
+# post-quantum keys by default, which bdbackup does not accept yet; ask for a
+# classic key (age 1.0 to 1.2 make only classic keys and lack the flag):
+#   age-keygen -pq=false -o backup-identity.txt
 # encrypt = true
 # One or more age X25519 recipients (age1..., lower case), each listed once.
 # Required with encrypt = true and refused without it. Add a second recipient

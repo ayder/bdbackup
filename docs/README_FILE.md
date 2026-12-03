@@ -64,9 +64,16 @@ it with `brew install age` on macOS, `apt install age` on Debian 12 and Ubuntu
 Create the key pair once, on a machine you trust:
 
 ```bash
-age-keygen -o backup-identity.txt
+age-keygen -pq=false -o backup-identity.txt
 # Public key: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
 ```
+
+`-pq=false` matters: age 1.3 and newer make post-quantum keys (`age1pq1…`) by
+default, and bdbackup 0.7.6 accepts classic X25519 keys only. Ubuntu's age 1.0
+and 1.1 cannot use post-quantum keys. They make classic keys and do not know the
+flag, so leave it out there. age 1.3 and newer print `age: warning: the encrypted
+file could be decrypted by a future quantum computer` when they work with a
+classic key. That is expected and not an error.
 
 Keep `backup-identity.txt` off the backup host. It is the only way to read the
 backups. A passphrase-protected identity works too: `age` asks for the
@@ -89,8 +96,9 @@ age_recipients = ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8
   silently produce a plain archive.
 - Each recipient is an `age1…` key in lower case, listed once. Any one of the
   matching identities opens the archive. Add a second recipient for recovery,
-  with its identity kept offline. SSH, plugin and file recipients are not
-  supported.
+  with its identity kept offline. Post-quantum (`age1pq1…`), SSH, plugin and
+  file recipients are not supported, and a post-quantum key is refused with a
+  message that names `-pq=false`.
 - The recipients are public. They may appear in the configuration, in process
   arguments and in history.
 
