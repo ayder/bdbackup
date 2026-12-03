@@ -298,7 +298,25 @@ class FileBackup:
         )
 
     def verify(self, result: BackupResult | None = None) -> BackupResult:
+        """Check an archive: a tar by reading it, a published age file by its header.
+
+        The host holds no identity, so a published age file cannot be decrypted here; a full
+        check of it is a restore with the identity. The staging tar of an encrypted job is still
+        a tar, and is read in full before it is encrypted.
+        """
         archive = result.path if result else self.tar_filename
+        if self.encrypt and archive != self._pending:
+            return self._verify_header(archive)
+        return self._verify_tar(archive)
+
+    def _verify_header(self, archive: Path) -> BackupResult:
+        try:
+            check_header(archive, len(self.age_recipients))
+        except (ValueError, OSError) as exc:
+            raise BackupError(f"Archive verification failed for {archive}: {exc}") from exc
+        return BackupResult(archive, size_bytes=archive.stat().st_size, success=True)
+
+    def _verify_tar(self, archive: Path) -> BackupResult:
         try:
             with tarfile.open(archive, "r:*") as tar:
                 count = 0

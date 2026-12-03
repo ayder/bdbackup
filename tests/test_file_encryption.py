@@ -402,9 +402,12 @@ def test_default_verify_rejects_a_published_file_with_a_damaged_header(
 @pytest.mark.parametrize(
     "damage,message",
     [
-        (lambda data: b"x" + data, "does not start with the age-encryption.org/v1 line"),
+        (lambda data: b"x" + data, "it does not start with the age-encryption.org/v1 line"),
         (lambda data: data[: data.index(b"--- ")], "the header has no MAC line"),
-        (lambda data: data[: data.index(b"--- ") + 49], "no encrypted data follows the header"),
+        (
+            lambda data: data[: data.index(b"\n", data.index(b"--- ")) + 1],
+            "no encrypted data follows the header",
+        ),
     ],
     ids=["version-line", "no-mac-line", "no-data"],
 )

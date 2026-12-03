@@ -373,7 +373,8 @@ def _run_pgbackrest_job(
     "--verify/--no-verify",
     default=True,
     show_default=True,
-    help="Verify the backup after creation.",
+    help="Verify the backup after creation. An age-encrypted file job is checked by its age "
+         "header only; a full check is a restore with the identity.",
 )
 @click.option("--dry-run", is_flag=True,
               help="Report what the job would do; run no backup tool and change nothing.")

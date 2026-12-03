@@ -18,10 +18,17 @@ from bdbackup.ledger import LedgerError, checksum
 from bdbackup.mysql import MySQLBackup, XtraBackup
 
 
-def backup_restore_info(backend) -> dict[str, str]:
-    """Save only recovery routing, never connection credentials or arbitrary options."""
+def backup_restore_info(backend) -> dict:
+    """Save only recovery routing, never connection credentials or arbitrary options.
+
+    The recipients of an age-encrypted file are public; restore names them when no identity file
+    is given.
+    """
     if isinstance(backend, FileBackup):
-        return {"kind": "file"}
+        info = {"kind": "file"}
+        if backend.encrypt:
+            info.update(encryption="age", recipients=list(backend.age_recipients))
+        return info
     if isinstance(backend, MySQLBackup):
         return {"kind": "mysqldump"}
     if isinstance(backend, XtraBackup):
