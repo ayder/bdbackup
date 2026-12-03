@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
+from bdbackup.age import check_header, check_settings, decrypt_to, encrypt_to
 from bdbackup.backends import BackupError, BackupResult
 from bdbackup.templates import build_matcher, resolve_patterns
 from bdbackup.utils import process_lock, today_stamp
@@ -37,6 +38,8 @@ class FileBackup:
         exclude_templates: Iterable[str] | None = None,
         follow_symlinks: bool = False,
         timestamp: bool = False,
+        encrypt: bool = False,
+        age_recipients: Iterable[str] | None = None,
     ):
         self.chdir = Path(chdir).expanduser().absolute() if chdir else None
         self.template_filename = Path(template_filename).expanduser() if template_filename else None
@@ -55,6 +58,7 @@ class FileBackup:
         )
         self.tar: tarfile.TarFile | None = None
         self._pending: Path | None = None
+        self._pending_age: Path | None = None
         self._lock = None
         self._expected: list[str] = []
         self.logger = logging.getLogger("bdbackup.file")
@@ -64,10 +68,15 @@ class FileBackup:
             raise ValueError("tar.zst requires Python 3.14 or newer; use tar or tar.gz")
         self.tar_opt, self.tar_ext = self.FORMATS[format]
         self.timestamp = timestamp
+        self.age_recipients = check_settings(encrypt, age_recipients)
+        self.encrypt = encrypt
         # One lock per destination, whether or not each run gets its own stamped name.
         self.lock_filename = Path(str(self.backup_dst) + self.tar_ext + ".lock")
         stamp = f"-{self._stamp()}" if timestamp else ""
-        self.tar_filename = Path(str(self.backup_dst) + stamp + self.tar_ext)
+        # An encrypted job publishes only the ciphertext, under the same name plus ".age".
+        self.tar_filename = Path(
+            str(self.backup_dst) + stamp + self.tar_ext + (".age" if encrypt else "")
+        )
         if self.backup_dst.is_dir():
             raise IsADirectoryError(f"backup_dst must be a file path: {self.backup_dst}")
         if self.template_filename:
@@ -94,13 +103,9 @@ class FileBackup:
         lock.__enter__()
         self._lock = lock
         try:
-            fd, name = tempfile.mkstemp(
-                prefix=f".{self.tar_filename.name}.",
-                suffix=".tmp",
-                dir=self.tar_filename.parent,
-            )
-            os.close(fd)
-            self._pending = Path(name)
+            # The staging tar is plaintext, so it is not named like the ciphertext it becomes.
+            plain = self.tar_filename.name.removesuffix(".age") if self.encrypt else None
+            self._pending = self._stage(plain or self.tar_filename.name)
             self._expected = []
             self.tar = tarfile.open(
                 self._pending,
@@ -111,6 +116,27 @@ class FileBackup:
         except BaseException:
             self.close_archive(publish=False)
             raise
+
+    def _stage(self, name: str) -> Path:
+        """Create an empty hidden 0600 staging file next to the destination."""
+        fd, staged = tempfile.mkstemp(
+            prefix=f".{name}.", suffix=".tmp", dir=self.tar_filename.parent
+        )
+        os.close(fd)
+        return Path(staged)
+
+    def _encrypt_pending(self) -> Path:
+        """Encrypt the verified staging tar to a second staging file and check what age wrote."""
+        self._pending_age = self._stage(self.tar_filename.name)
+        encrypt_to(self._pending, self._pending_age, self.age_recipients)
+        os.chmod(self._pending_age, 0o600)
+        try:
+            check_header(self._pending_age, len(self.age_recipients))
+        except ValueError as exc:
+            raise BackupError(f"age wrote an invalid archive: {exc}") from None
+        with self._pending_age.open("rb") as stream:
+            os.fsync(stream.fileno())
+        return self._pending_age
 
     def close_archive(self, *, publish: bool = True) -> None:
         """Close, verify and publish; on any error discard only staging output."""
@@ -123,23 +149,33 @@ class FileBackup:
                 with tarfile.open(self._pending, "r:*") as archive:
                     if self._expected and archive.getnames() != self._expected:
                         raise BackupError("Archive members do not match the selected inputs")
-                with self._pending.open("rb") as stream:
-                    os.fsync(stream.fileno())
+                if self.encrypt:
+                    # Only the ciphertext is published: the plaintext tar is never renamed.
+                    publishing = self._encrypt_pending()
+                else:
+                    publishing = self._pending
+                    with self._pending.open("rb") as stream:
+                        os.fsync(stream.fileno())
                 # A stamped archive is never replaced. The destination lock is held here,
                 # so no other run of this destination can publish between check and rename.
                 if self.timestamp and self.tar_filename.exists():
                     raise BackupError(f"Archive already exists: {self.tar_filename}")
-                os.replace(self._pending, self.tar_filename)
+                os.replace(publishing, self.tar_filename)
         finally:
             self.tar = None
             try:
                 if self._pending is not None:
                     self._pending.unlink(missing_ok=True)
             finally:
-                self._pending = None
-                if self._lock is not None:
-                    self._lock.__exit__(None, None, None)
-                    self._lock = None
+                try:
+                    if self._pending_age is not None:
+                        self._pending_age.unlink(missing_ok=True)
+                finally:
+                    self._pending = None
+                    self._pending_age = None
+                    if self._lock is not None:
+                        self._lock.__exit__(None, None, None)
+                        self._lock = None
 
     def _match_roots(self) -> list[Path]:
         if self.chdir:
@@ -262,7 +298,25 @@ class FileBackup:
         )
 
     def verify(self, result: BackupResult | None = None) -> BackupResult:
+        """Check an archive: a tar by reading it, a published age file by its header.
+
+        The host holds no identity, so a published age file cannot be decrypted here; a full
+        check of it is a restore with the identity. The staging tar of an encrypted job is still
+        a tar, and is read in full before it is encrypted.
+        """
         archive = result.path if result else self.tar_filename
+        if self.encrypt and archive != self._pending:
+            return self._verify_header(archive)
+        return self._verify_tar(archive)
+
+    def _verify_header(self, archive: Path) -> BackupResult:
+        try:
+            check_header(archive, len(self.age_recipients))
+        except (ValueError, OSError) as exc:
+            raise BackupError(f"Archive verification failed for {archive}: {exc}") from exc
+        return BackupResult(archive, size_bytes=archive.stat().st_size, success=True)
+
+    def _verify_tar(self, archive: Path) -> BackupResult:
         try:
             with tarfile.open(archive, "r:*") as tar:
                 count = 0
@@ -295,12 +349,34 @@ class FileBackup:
         return filtered
 
     @classmethod
-    def restore_archive(cls, archive: str | Path, extract_dir: str | Path) -> Path:
-        """Restore safe files, directories and contained links on every supported Python."""
+    def restore_archive(
+        cls, archive: str | Path, extract_dir: str | Path, identity: Path | None = None
+    ) -> Path:
+        """Restore safe files, directories and contained links on every supported Python.
+
+        With an ``identity`` the archive is age-encrypted. It is decrypted to a hidden 0600
+        file next to the destination, and only after age succeeds, which means the whole stream
+        authenticated, is that file extracted. The file is removed whatever happens.
+        """
+        source = Path(archive).expanduser()
         dest = Path(extract_dir).expanduser()
+        if identity is None:
+            return cls._extract(source, dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tar.tmp", dir=dest.parent)
+        os.close(fd)
+        plain = Path(name)
+        try:
+            decrypt_to(source, plain, identity)
+            return cls._extract(plain, dest)
+        finally:
+            plain.unlink(missing_ok=True)
+
+    @classmethod
+    def _extract(cls, archive: Path, dest: Path) -> Path:
         dest.mkdir(parents=True, exist_ok=True)
         try:
-            with tarfile.open(Path(archive).expanduser(), "r:*") as tar:
+            with tarfile.open(archive, "r:*") as tar:
                 # extractall restores directory metadata after its children.
                 tar.extractall(dest, filter=cls._restore_filter)  # noqa: S202
         except (tarfile.TarError, OSError, EOFError) as exc:

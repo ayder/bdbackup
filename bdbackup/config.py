@@ -114,6 +114,8 @@ class Config:
             active = section.pop("active", True)
             if not isinstance(active, bool):
                 raise ConfigError(f"Job {name!r}: active must be true or false")
+            if "age_recipients" in section and job_type != "file":
+                raise ConfigError(f"Job {name!r}: age_recipients applies only to file jobs")
             copy = None
             if "copy" in section:
                 try:

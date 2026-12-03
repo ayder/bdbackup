@@ -1,10 +1,13 @@
 """Host-side witnesses for the SSH Docker harness without executing Docker."""
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from bdbackup.age import RECIPIENT
 from scripts import integration_ssh_copy as harness
+from tests.age_fake import RECIPIENT as SAMPLE
 
 
 def test_wheel_source_hash_covers_python_shell_and_packaging(tmp_path):
@@ -70,3 +73,33 @@ def test_assertions_print_pass_and_name_the_failure(capsys):
     assert capsys.readouterr().out == "PASS: the file is published\n"
     with pytest.raises(AssertionError, match="the checksum matches"):
         harness.expect("the checksum matches", False)
+
+
+def test_the_encrypted_case_is_part_of_the_gate_and_the_images_install_age():
+    assert "encrypted" in harness.CASES
+    dockerfile = Path(harness.__file__).parent / "docker" / "ssh-copy.Dockerfile"
+    lines = dockerfile.read_text().splitlines()
+    start = next(index for index, line in enumerate(lines) if "apt-get install" in line)
+    block = [lines[start]]
+    while block[-1].endswith("\\"):
+        block.append(lines[start + len(block)])
+    assert "age" in " ".join(block).replace("\\", " ").split(), "the images need the age package"
+
+
+def test_the_stanza_types_of_an_age_header_are_read_up_to_the_mac_line():
+    data = (
+        b"age-encryption.org/v1\n-> X25519 abc\nAAAA\n-> X25519 def\nBBBB\n"
+        b"-> grease-q 1\nCCCC\n--- mac\n\x00-> X25519 in the data\n--- not a header\n"
+    )
+    assert harness.header_stanzas(data) == ["X25519", "X25519", "grease-q"]
+
+
+def test_the_recipient_of_an_identity_file_is_its_public_key_line():
+    text = f"# created: 2026-12-03T10:00:00Z\n# public key: {SAMPLE}\nAGE-SECRET-KEY-1ABC\n"
+    assert harness.recipient_of(text) == SAMPLE
+
+
+def test_a_recipient_with_a_broken_checksum_still_passes_the_configuration_rules():
+    broken = harness.break_checksum(SAMPLE)
+    assert broken != SAMPLE and broken[:-1] == SAMPLE[:-1], "only the last character changes"
+    assert RECIPIENT.fullmatch(broken), "bdbackup must reach the age probe, not its own rule"

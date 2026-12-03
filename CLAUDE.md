@@ -17,7 +17,7 @@ updates the baselines there before calling it.
 | File | Owns |
 |---|---|
 | `README.md` | The overview, installation, commands and exit codes, common configuration (`active`, `--dry-run`, scheduling), validation, history and restore, development and release; the Documentation table linking the files below. |
-| `docs/README_FILE.md` | File jobs, exclusion templates, `restore --archive`. |
+| `docs/README_FILE.md` | File jobs, exclusion templates, age encryption of file archives, `restore --archive` and `--identity-file`. |
 | `docs/README_MYSQLDUMP.md` | mysqldump jobs. |
 | `docs/README_XTRABACKUP.md` | xtrabackup jobs (Percona XtraBackup and MariaDB Backup), `restore --backup`, encryption, engine pruning. |
 | `docs/README_SYSTEMD.md` | Running xtrabackup jobs from systemd units and timers. |

@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -28,7 +29,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager, nullcontext, suppress
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -37,6 +38,7 @@ FIXTURES = {"22.04": "legacy SCP", "24.04": "SFTP"}
 CASES = (
     "rsync", "scp", "existing-name", "publish-race", "checksum", "unreachable",
     "unknown-host", "refused-key", "session-stop", "session-stall", "killed-transfer",
+    "encrypted",
 )
 COLLISIONS = ("existing file", "existing directory", "dangling symlink", "after precheck")
 # The Ubuntu sshd login sessions can retain these masks.
@@ -47,6 +49,8 @@ USER = "bdprobe"
 BD_BACKUP = "/opt/bdbackup/bin/bdbackup"
 COPY_SUCCESS = "Real SSH backup copies passed"
 JOB_DEADLINE = 90
+AGE_MAGIC = b"age-encryption.org/v1\n"
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def source_hash(root=ROOT):
@@ -82,6 +86,25 @@ def verify(ubuntu, report):
                 label = f"{protocol} with umask {umask:03o}, source {source:04o}"
                 expect(f"{label}: observed protocol", observed == protocol)
                 expect(f"{label}: staged permissions capped", after == before & source)
+
+
+def header_stanzas(data):
+    """The stanza types of an age header: its `-> TYPE ...` lines before the `--- ` MAC line."""
+    header = data.split(b"\n--- ", 1)[0]
+    return [line.split(b" ")[1].decode() for line in header.split(b"\n") if line.startswith(b"-> ")]
+
+
+def recipient_of(identity):
+    """The public key that age-keygen writes into an identity file."""
+    for line in identity.splitlines():
+        if line.startswith("# public key: "):
+            return line.split(": ", 1)[1].strip()
+    raise RuntimeError("the identity file holds no public key line")
+
+
+def break_checksum(recipient):
+    """The same shape with a wrong bech32 checksum: the last character moves within the alphabet."""
+    return recipient[:-1] + BECH32[(BECH32.index(recipient[-1]) + 1) % len(BECH32)]
 
 
 def capture(*argv, check=True):
@@ -304,6 +327,13 @@ sys.exit(result.returncode)
 """
 
 
+def encryption(recipients):
+    if not recipients:
+        return ""
+    listed = ", ".join(f'"{key}"' for key in recipients)
+    return f"encrypt=true\nage_recipients=[{listed}]\n"
+
+
 class FileJob:
     def __init__(self, work):
         self.work = work
@@ -323,12 +353,13 @@ class FileJob:
         self.payload.write_bytes(b"synthetic backup contents\n")
         (work / "paths").write_text("payload\n")
 
-    def configure(self, method, *, slow=False):
+    def configure(self, method, *, slow=False, recipients=(), archive_format="tar"):
         args = "bwlimit=128\n" if slow else ""
         self.config.write_text(
             '[history]\ndatabase="history.db"\n'
             '[archive]\ntype="file"\nchdir="input"\ntemplate_filename="paths"\n'
-            'backup_dst="archives/archive"\nformat="tar"\ntimestamp=true\n'
+            f'backup_dst="archives/archive"\nformat="{archive_format}"\ntimestamp=true\n'
+            f"{encryption(recipients)}"
             "[archive.copy]\n"
             f'destination="{self.destination}"\n'
             f'method="{method}"\nssh_config="{self.ssh_config}"\n{args}'
@@ -688,6 +719,311 @@ def killed_transfer(job):
                leftover.is_file())
 
 
+def keygen(path):
+    """A real age identity at `path` and its recipient."""
+    capture("age-keygen", "-o", path)
+    return path, recipient_of(path.read_text())
+
+
+def cli(job, *args, path=None):
+    """Run the installed bdbackup as an operator would: no terminal, in the job's directory."""
+    env = {**os.environ, "PATH": path} if path else None
+    return subprocess.run(  # noqa: S603
+        (BD_BACKUP, *map(str, args)), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        cwd=job.work, env=env, timeout=60, check=False,
+    )
+
+
+def said(result):
+    return result.stdout + result.stderr
+
+
+def exits(label, result, code):
+    expect(f"{label} exits {code}", result.returncode == code, said(result))
+
+
+def leftovers(directory):
+    return sorted(path.name for path in directory.iterdir() if path.name.startswith("."))
+
+
+def tree(directory):
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*")) if path.is_file()
+    }
+
+
+def real_age_facts(job, ubuntu, identity, recipient):
+    """What the unit tests assume about age, observed on the real binary of this image."""
+    version = capture("age", "--version")
+    printed = (version.stdout or version.stderr).strip()
+    print(f"Ubuntu {ubuntu}: age --version prints {printed!r}", flush=True)
+    found = re.match(r"v?(\d+)\.(\d+)", printed)
+    expect("age --version prints a version of 1.0 or newer", bool(found) and int(found[1]) >= 1,
+           printed)
+
+    plain, sealed, opened = (job.work / name for name in ("fact.plain", "fact.age", "fact.out"))
+    plain.write_bytes(b"fact payload")
+    junk = b"x" * 4096
+    for target in (sealed, opened):
+        target.write_bytes(junk)
+        target.chmod(0o600)
+    capture("age", "--encrypt", "-r", recipient, "-o", sealed, plain)
+    expect(
+        "age --encrypt -o overwrites an existing 0600 file and keeps its mode",
+        stat.S_IMODE(sealed.stat().st_mode) == 0o600 and sealed.read_bytes().startswith(AGE_MAGIC)
+        and sealed.stat().st_size < len(junk),
+    )
+    capture("age", "--decrypt", "-i", identity, "-o", opened, sealed)
+    expect(
+        "age --decrypt -o overwrites an existing 0600 file and keeps its mode",
+        stat.S_IMODE(opened.stat().st_mode) == 0o600 and opened.read_bytes() == b"fact payload",
+    )
+
+    probe = ("age", "--encrypt", "-r", recipient, "-o", os.devnull)
+    answer = subprocess.run(  # noqa: S603
+        probe, input=b"", capture_output=True, timeout=20, check=False,
+    )
+    expect("age --encrypt -r R -o /dev/null on empty input exits 0", answer.returncode == 0,
+           answer.stderr.decode())
+    broken = break_checksum(recipient)
+    answer = subprocess.run(  # noqa: S603
+        ("age", "--encrypt", "-r", broken, "-o", os.devnull),  # noqa: S607
+        input=b"", capture_output=True, timeout=20, check=False,
+    )
+    print(f"Ubuntu {ubuntu}: age on a broken checksum exits {answer.returncode}: "
+          f"{answer.stderr.decode().strip()!r}", flush=True)
+    expect("age refuses a recipient whose bech32 checksum is wrong", answer.returncode != 0)
+
+
+def listing(archive, flags):
+    """`age -d` output through tar, as in the documented recovery command."""
+    return subprocess.run(  # noqa: S603
+        ("tar", flags), input=archive,  # noqa: S607
+        capture_output=True, timeout=30, check=False,
+    )
+
+
+def damaged(sealed):
+    middle = len(sealed) // 2
+    return {
+        "truncated inside the header": sealed[:60],
+        "truncated in the payload": sealed[:middle],
+        "missing its last byte": sealed[:-1],
+        "one flipped payload byte": (
+            sealed[:middle] + bytes([sealed[middle] ^ 0xFF]) + sealed[middle + 1:]
+        ),
+    }
+
+
+def encrypted_case(job, ubuntu):
+    work = job.work
+    keys = {name: keygen(work / f"{name}.txt") for name in ("main", "recovery", "other")}
+    main, main_key = keys["main"]
+    recovery, recovery_key = keys["recovery"]
+    other, _ = keys["other"]
+    real_age_facts(job, ubuntu, main, main_key)
+
+    # Several 64 KiB age chunks that gzip cannot shrink, so a damaged copy fails after age has
+    # already written plaintext.
+    big = os.urandom(256 * 1024)
+    (work / "input" / "big").write_bytes(big)
+    (work / "paths").write_text("payload\nbig\n")
+    expected = {"payload": job.payload.read_bytes(), "big": big}
+    job.configure("rsync", recipients=(main_key, recovery_key), archive_format="tar.gz")
+    fetched = work / "fetched.tar.gz.age"
+    with server(work, 0o022):
+        run = job.run()
+        run.expect_exit(0)
+        row = job.backup()
+        published(job, row)
+        local, final = Path(row["path"]), job.final(row)
+        capture("rsync", "-e", f"ssh -F {job.ssh_config}", f"probe:{final}", fetched)
+
+    # b: the server holds only the .age file.
+    expect("the stamped name ends in .tar.gz.age",
+           local.name.startswith("archive-") and local.name.endswith(".tar.gz.age"), local.name)
+    expect("the server holds only the .age file",
+           sorted(path.name for path in job.dest.iterdir()) == [local.name])
+    expect("the host publishes only the .age file",
+           [p.name for p in local.parent.iterdir() if not p.name.endswith(".lock")] == [local.name])
+    sealed = final.read_bytes()
+    expect(
+        "the server's file is age ciphertext, not the tar",
+        sealed.startswith(AGE_MAGIC) and not sealed.startswith(b"\x1f\x8b")
+        and expected["payload"] not in sealed and big[:64] not in sealed,
+    )
+    expect("the published file equals the local one and has mode 0600",
+           local.read_bytes() == sealed and stat.S_IMODE(local.stat().st_mode) == 0o600)
+    expect("no staging file is left on the host or the server",
+           not leftovers(local.parent) and not job.staged())
+    with closing(sqlite3.connect(f"{job.database.as_uri()}?mode=ro", uri=True)) as db:
+        encrypted, info = db.execute(
+            "SELECT encrypted, restore_info FROM backup_runs WHERE id = ?", (row["id"],),
+        ).fetchone()
+    expect("history marks the record age-encrypted to both recipients",
+           encrypted == 1 and json.loads(info) == {
+               "kind": "file", "encryption": "age", "recipients": [main_key, recovery_key],
+           }, info)
+    stanzas = header_stanzas(sealed)
+    print(f"Ubuntu {ubuntu}: header stanzas {stanzas}", flush=True)
+    expect("the real header holds one X25519 stanza per recipient", stanzas.count("X25519") == 2,
+           str(stanzas))
+
+    # c: a fetched copy decrypts with plain age, from either recipient's identity.
+    expect("the fetched copy is the published file", fetched.read_bytes() == sealed)
+    for name, identity in (("main", main), ("recovery", recovery)):
+        plain = subprocess.run(  # noqa: S603
+            ("age", "-d", "-i", identity, fetched),  # noqa: S607
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False,
+        )
+        expect(f"plain age -d -i decrypts the fetched copy with the {name} identity",
+               plain.returncode == 0, plain.stderr.decode())
+        for flags in ("-t", "-tz"):
+            result = listing(plain.stdout, flags)
+            print(f"Ubuntu {ubuntu}: age -d -i {name} | tar {flags} exits {result.returncode}: "
+                  f"{result.stdout.decode().split()} {result.stderr.decode().strip()!r}",
+                  flush=True)
+        result = listing(plain.stdout, "-tz")
+        names = sorted(result.stdout.decode().split())
+        expect(f"the decrypted tar ({name}) lists both files",
+               result.returncode == 0 and names == sorted(expected), result.stderr.decode())
+
+    # d: restore from history and with --archive, by plain, wrong and damaged identities.
+    cannot = work / "cannot-be-created"
+    result = cli(job, "restore", "-c", job.config, "--backup-id", row["id"], "--yes",
+                 "-d", cannot)
+    exits("history restore without --identity-file", result, 2)
+    expect("the message names the option and both recipients",
+           all(text in said(result) for text in ("--identity-file", main_key, recovery_key)),
+           said(result))
+    exits("--archive of an age file without --identity-file",
+          cli(job, "restore", "--archive", fetched, "-d", cannot), 2)
+    expect("a refused restore creates nothing", not cannot.exists())
+
+    restored = work / "restored-history"
+    result = cli(job, "restore", "-c", job.config, "--backup-id", row["id"], "--yes",
+                 "-d", restored, "--identity-file", main)
+    exits("history restore with --identity-file", result, 0)
+    expect("history restore recovers every file byte for byte", tree(restored) == expected,
+           said(result))
+    restored = work / "restored-archive"
+    result = cli(job, "restore", "--archive", fetched, "-d", restored, "--identity-file", recovery)
+    exits("--archive restore with the recovery identity", result, 0)
+    expect("archive restore recovers every file byte for byte", tree(restored) == expected,
+           said(result))
+    expect("restores leave no temporary file next to the destination", not leftovers(work))
+
+    result = cli(job, "restore", "-c", job.config, "--backup-id", row["id"], "--yes",
+                 "-d", cannot, "--identity-file", other)
+    exits("history restore with a wrong identity", result, 1)
+    expect("age's own message and the pointer to it are shown",
+           "age could not decrypt" in said(result), said(result))
+    expect("a wrong identity extracts nothing and leaves no temporary file",
+           not cannot.exists() and not leftovers(work))
+    for name, content in damaged(sealed).items():
+        copy = work / "damaged.tar.gz.age"
+        copy.write_bytes(content)
+        result = cli(job, "restore", "--archive", copy, "-d", cannot, "--identity-file", main)
+        exits(f"--archive restore of a copy {name}", result, 1)
+        expect(f"a copy {name} extracts nothing and leaves no temporary file",
+               "age could not decrypt" in said(result) and not cannot.exists()
+               and not leftovers(work), said(result))
+
+    gfs_rotation(job, main, main_key, expected)
+    validation(job, main_key, recovery_key)
+
+
+def gfs_rotation(job, main, main_key, expected):
+    base = job.work
+    config = base / "gfs.toml"
+    config.write_text(
+        f'[history]\ndatabase="{base}/gfs.db"\n'
+        f'[archive]\ntype="file"\nchdir="{base}/input"\ntemplate_filename="{base}/paths"\n'
+        f'backup_dst="{base}/BACKUP/files/archive"\nformat="tar.gz"\ntimestamp=true\n'
+        f"{encryption((main_key,))}"
+        '[gfs-main]\ntype="gfs"\n'
+        f'[[gfs-main.stage]]\npaths=["{base}/BACKUP"]\nperiod="daily"\nkeep="5d"\n'
+        f'[[gfs-main.stage]]\npaths=["{base}/NFS/daily"]\nperiod="daily"\nkeep="20d"\n'
+    )
+    daily = base / "NFS" / "daily"
+    daily.mkdir(parents=True)
+    (daily / ".bdbackup-destination").touch()
+    for number in (1, 2):
+        if number == 2:
+            time.sleep(1.1)  # stamped names have one-second resolution
+        exits(f"encrypted job into the first stage (run {number})",
+              cli(job, "run", "-c", config, "-j", "archive"), 0)
+    with closing(sqlite3.connect(base / "gfs.db")) as db, db:
+        (old_id, old), (_, new) = db.execute("SELECT id, path FROM backup_runs ORDER BY id")
+        week_ago = (datetime.now(UTC) - timedelta(days=7)).isoformat()
+        db.execute("UPDATE backup_runs SET completed_at = ? WHERE id = ?", (week_ago, old_id))
+    result = cli(job, "run", "-c", config, "-j", "gfs-main")
+    exits("GFS rotation", result, 0)
+    moved = daily / "files" / Path(old).name
+    expect("GFS moved the week-old .age unit to the second stage",
+           moved.is_file() and not Path(old).exists() and Path(new).is_file(), said(result))
+    expect("the moved unit is still age ciphertext", moved.read_bytes().startswith(AGE_MAGIC))
+
+    restored = base / "restored-gfs"
+    result = cli(job, "restore", "-c", config, "--backup-id", old_id, "--yes", "-d", restored,
+                 "--identity-file", main)
+    exits("history restore of the moved unit", result, 0)
+    expect("the restore reads the unit at its new location and recovers every file",
+           f"Backup: {moved}" in said(result) and tree(restored) == expected, said(result))
+
+    content = bytearray(moved.read_bytes())
+    content[len(content) // 2] ^= 0xFF
+    moved.write_bytes(content)
+    result = cli(job, "restore", "-c", config, "--backup-id", old_id, "--yes",
+                 "-d", base / "restored-tampered", "--identity-file", main)
+    exits("history restore of a tampered moved unit", result, 1)
+    expect("the ledger checksum refuses the ciphertext before age runs",
+           "replaced/modified" in said(result) and "age could not decrypt" not in said(result)
+           and not (base / "restored-tampered").exists() and not leftovers(base), said(result))
+
+
+def validation(job, main_key, recovery_key):
+    base = job.work
+    (base / "validated").mkdir()
+    config = base / "validate.toml"
+
+    def validate(extra, path=None):
+        config.write_text(
+            f'[history]\ndatabase="{base}/validate.db"\n'
+            f'[archive]\ntype="file"\nchdir="{base}/input"\ntemplate_filename="{base}/paths"\n'
+            f'backup_dst="{base}/validated/archive"\nformat="tar.gz"\ntimestamp=true\n{extra}'
+        )
+        return cli(job, "run", "-c", config, "-j", "archive", "--validate", path=path)
+
+    result = validate(encryption((main_key, recovery_key)))
+    exits("--validate of the encrypted job", result, 0)
+    version = next((line for line in said(result).splitlines() if "age version" in line), "")
+    print(f"validation: {version}", flush=True)
+    expect("--validate reports the real age version and accepts both recipients",
+           version.startswith("[OK] age version ") and all(
+               f"[OK] age recipient {key} is accepted by age." in said(result)
+               for key in (main_key, recovery_key)
+           ), said(result))
+
+    result = validate('encrypt=true\nage_recipients=["age1notarecipient"]\n')
+    exits("--validate with a malformed recipient", result, 1)
+    expect("the malformed recipient is named", "age1notarecipient" in said(result), said(result))
+    result = validate("encrypt=true\n")
+    exits("--validate with encrypt = true and no recipients", result, 1)
+    expect("the missing recipients are named", "requires age_recipients" in said(result),
+           said(result))
+    result = validate(encryption((break_checksum(main_key),)))
+    exits("--validate with a recipient of a broken checksum", result, 1)
+    expect("real age rejects it and bdbackup says so",
+           "is rejected by age" in said(result), said(result))
+    result = validate(encryption((main_key,)), path="/opt/bdbackup/bin")
+    exits("--validate without age in PATH", result, 1)
+    expect("the missing age executable is reported",
+           "Required executable 'age' is missing" in said(result), said(result))
+    expect("a failed --validate publishes nothing", not list((base / "validated").iterdir()))
+
+
 def run_inside(ubuntu, selected):
     choices = (selected,) if selected else CASES
     for case in choices:
@@ -706,6 +1042,8 @@ def run_inside(ubuntu, selected):
                     connection_case(job, case)
                 elif case in {"session-stop", "session-stall"}:
                     disconnected_transfer(job, case)
+                elif case == "encrypted":
+                    encrypted_case(job, ubuntu)
                 else:
                     killed_transfer(job)
 

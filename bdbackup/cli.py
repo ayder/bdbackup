@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -15,6 +16,7 @@ import click
 from click.core import ParameterSource
 
 from bdbackup import __version__, copy_runner
+from bdbackup.age import has_magic
 from bdbackup.backends import BackupError, setup_logging
 from bdbackup.config import Config, ConfigError, Job, build_backend
 from bdbackup.filebackup import FileBackup
@@ -179,6 +181,11 @@ def _dry_run(config: Config, job: Job, incremental: bool) -> None:
         _protect_history(backend, config)
         backend.backup(dry_run=True)
         _echo(f"Dry run; would create: {backend.tar_filename}")
+        if backend.encrypt:
+            _echo(
+                f"Would encrypt to {len(backend.age_recipients)} age recipient(s): "
+                f"{backend.tar_filename}"
+            )
     elif isinstance(backend, MySQLBackup):
         _echo(f"Dry run; would dump {backend.selection()} into {backend.out_dir}")
     elif isinstance(backend, PBM):
@@ -368,7 +375,8 @@ def _run_pgbackrest_job(
     "--verify/--no-verify",
     default=True,
     show_default=True,
-    help="Verify the backup after creation.",
+    help="Verify the backup after creation. An age-encrypted file job is checked by its age "
+         "header only; a full check is a restore with the identity.",
 )
 @click.option("--dry-run", is_flag=True,
               help="Report what the job would do; run no backup tool and change nothing.")
@@ -495,7 +503,7 @@ def run(
 
 
 def _restore_mode(config_path, backup_id, job, yes, dst, archive, backup, root, binary,
-                  encrypt_key_file) -> str:
+                  encrypt_key_file, identity_file) -> str:
     """Name the restore mode, or refuse a combination that mixes modes (spec 10 §2)."""
     if archive is not None and (backup is not None or root is not None):
         raise click.UsageError("--archive and --backup cannot be combined")
@@ -514,10 +522,41 @@ def _restore_mode(config_path, backup_id, job, yes, dst, archive, backup, root, 
     if archive is not None and binary is not None:
         raise click.UsageError("--binary applies only to --backup")
     if archive is not None and encrypt_key_file is not None:
-        raise click.UsageError("--encrypt-key-file does not apply to --archive")
+        raise click.UsageError(
+            "--encrypt-key-file does not apply to --archive; use --identity-file for an "
+            "age-encrypted archive"
+        )
+    if backup is not None and identity_file is not None:
+        raise click.UsageError(
+            "--identity-file does not apply to --backup; use --encrypt-key-file for an "
+            "encrypted physical backup"
+        )
     if dst is None:
         raise click.UsageError("Provide --dst for --archive and --backup")
     return "archive" if archive is not None else "backup"
+
+
+def _check_identity(record, encrypt_key_file, identity_file) -> None:
+    """Refuse, before any prompt, a restore whose key option does not fit the chosen record."""
+    info = json.loads(record.restore_info)
+    if info.get("encryption") == "age":
+        if encrypt_key_file is not None:
+            raise click.UsageError(
+                f"--encrypt-key-file does not apply to backup {record.id}: it is encrypted with "
+                "age; use --identity-file"
+            )
+        if identity_file is None:
+            recipients = ", ".join(info.get("recipients", []))
+            raise click.UsageError(
+                f"Backup {record.id} is encrypted with age to {recipients}; provide "
+                "--identity-file with the identity of one of these recipients"
+            )
+    elif identity_file is not None:
+        hint = (
+            "an xtrabackup backup takes --encrypt-key-file"
+            if record.backup_type.startswith("xtrabackup") else "it is not encrypted with age"
+        )
+        raise click.UsageError(f"--identity-file does not apply to backup {record.id}: {hint}")
 
 
 def _echo_restore_command(directory: Path) -> None:
@@ -543,7 +582,8 @@ def _echo_restore_command(directory: Path) -> None:
     help="Recovery directory; history mode suggests a new path when omitted.",
 )
 @click.option("--archive", type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              help="Restore this tar archive (no history needed).")
+              help="Restore this tar archive (no history needed); an age-encrypted one "
+                   "also needs --identity-file.")
 @click.option("--backup", type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Prepare this physical backup directory (needs --root).")
 @click.option("--root", type=click.Path(exists=True, file_okay=False, path_type=Path),
@@ -552,6 +592,9 @@ def _echo_restore_command(directory: Path) -> None:
                                "default: xtrabackup.")
 @click.option("--encrypt-key-file", type=click.Path(dir_okay=False, path_type=Path),
               help="Key file for an encrypted physical backup; overrides the one in history.")
+@click.option("--identity-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="age identity file for an age-encrypted file backup or archive, as for "
+                   "`age -i`; a passphrase-protected identity is asked for on the terminal.")
 def restore(
     config_path: Path | None,
     backup_id: int | None,
@@ -563,14 +606,23 @@ def restore(
     root: Path | None,
     binary: str | None,
     encrypt_key_file: Path | None,
+    identity_file: Path | None,
 ) -> int:
     """Restore a backup from history, a tar archive, or a physical backup directory."""
     mode = _restore_mode(config_path, backup_id, job, yes, dst, archive, backup, root, binary,
-                         encrypt_key_file)
+                         encrypt_key_file, identity_file)
 
     def _run():
         if mode == "archive":
-            restored = FileBackup.restore_archive(archive, dst)
+            # The name says nothing: age data is told by its first bytes.
+            encrypted = has_magic(archive)
+            if encrypted and identity_file is None:
+                raise click.UsageError(f"{archive} is encrypted with age; provide --identity-file")
+            if identity_file is not None and not encrypted:
+                raise click.UsageError(
+                    f"--identity-file does not apply to {archive}: it is not encrypted with age"
+                )
+            restored = FileBackup.restore_archive(archive, dst, identity=identity_file)
             _echo(f"Restored to: {restored}")
             _echo_restore_command(restored)
             return
@@ -614,6 +666,7 @@ def restore(
                 raise click.UsageError("The selected backup does not belong to --job")
         if not gfs_store.available(record, known):
             raise BackupError("Backup is unsuccessful, missing, or has been replaced/modified")
+        _check_identity(record, encrypt_key_file, identity_file)
         managed = record.id in known
         current_job = config.jobs.get(record.job_name)
         restore_root = (
@@ -635,7 +688,7 @@ def restore(
         if encrypt_key_file is not None and not record.backup_type.startswith("xtrabackup"):
             raise click.UsageError("--encrypt-key-file requires a physical backup")
         restored = restore_record(record, destination, encrypt_key_file=encrypt_key_file,
-                                  history=history,
+                                  identity=identity_file, history=history,
                                   on_source=(lambda path: _echo(f"Backup: {path}"))
                                   if managed else None)
         if record.backup_type == "mysqldump":
