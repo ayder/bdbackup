@@ -132,3 +132,65 @@ def test_valid_encryption_settings_reach_the_backend(tmp_path):
     backend = FileBackup(**job.params)
     assert backend.encrypt is True
     assert backend.age_recipients == (RECIPIENT, OTHER_RECIPIENT)
+
+
+STAMP = "2026-12-03-120000"
+KEYS = [RECIPIENT, OTHER_RECIPIENT]
+
+
+@pytest.fixture
+def stamped(monkeypatch):
+    monkeypatch.setattr(FileBackup, "_stamp", staticmethod(lambda: STAMP))
+
+
+@pytest.mark.parametrize("stamp", ["", f"-{STAMP}"], ids=["plain", "timestamp"])
+@pytest.mark.parametrize("format,extension", [("tar", ".tar"), ("tar.gz", ".tar.gz")])
+def test_encrypted_job_publishes_the_age_name_and_keeps_the_lock_name(
+    tmp_path, stamped, stamp, format, extension
+):
+    options = {"backup_dst": tmp_path / "out" / "notes", "format": format, "timestamp": bool(stamp)}
+    encrypted = FileBackup(**options, encrypt=True, age_recipients=KEYS)
+    plain = FileBackup(**options)
+    destination = f"{tmp_path / 'out' / 'notes'}{stamp}{extension}"
+    assert str(plain.tar_filename) == destination
+    assert str(encrypted.tar_filename) == destination + ".age"
+    assert encrypted.lock_filename == plain.lock_filename, "one lock serves both"
+    assert encrypted.lock_filename.name == f"notes{extension}.lock"
+
+
+@pytest.mark.parametrize("keys", [KEYS[:1], KEYS], ids=["one", "two"])
+def test_dry_run_reports_the_recipient_count_and_the_age_path(tmp_path, stamped, keys):
+    config = write_config(tmp_path, "timestamp=true\nencrypt=true\n" + recipients(*keys))
+    result = invoke("run", "--dry-run", "-c", config, "-j", JOB)
+    published = tmp_path / "out" / f"notes-{STAMP}.tar.gz.age"
+    assert result.exit_code == 0, result.output
+    assert f"Dry run; would create: {published}" in result.output
+    assert f"Would encrypt to {len(keys)} age recipient(s): {published}" in result.output
+    assert not (tmp_path / "out").exists(), "a dry run writes nothing"
+
+
+def test_dry_run_of_a_plain_job_does_not_mention_encryption(tmp_path, stamped):
+    result = invoke("run", "--dry-run", "-c", write_config(tmp_path, "timestamp=true\n"), "-j", JOB)
+    assert result.exit_code == 0, result.output
+    assert f"Dry run; would create: {tmp_path / 'out' / f'notes-{STAMP}.tar.gz'}" in result.output
+    assert "Would encrypt" not in result.output
+
+
+GFS = (
+    '[history]\ndatabase="state/history.db"\n'
+    f'[{JOB}]\ntype="file"\ntemplate_filename="paths"\nbackup_dst="BACKUP/files/notes"\n'
+    'format="tar.gz"\n{job}'
+    '[gfs-main]\ntype="gfs"\n'
+    '[[gfs-main.stage]]\npaths=["BACKUP"]\nperiod="daily"\nkeep="5d"\n'
+    '[[gfs-main.stage]]\npaths=["NFS/daily"]\nperiod="daily"\nkeep="20d"\n'
+)
+
+
+def test_gfs_first_stage_takes_the_stamped_encrypted_job_and_still_needs_timestamp(tmp_path):
+    config = tmp_path / "config.toml"
+    encrypted = "encrypt=true\n" + recipients(RECIPIENT)
+    config.write_text(GFS.replace("{job}", "timestamp=true\n" + encrypted))
+    assert Config(config).get(JOB).params["encrypt"] is True
+    config.write_text(GFS.replace("{job}", encrypted))
+    with pytest.raises(ConfigError, match=r"writes into first stage .*set timestamp = true"):
+        Config(config)
