@@ -37,6 +37,8 @@ class FileBackup:
         exclude_templates: Iterable[str] | None = None,
         follow_symlinks: bool = False,
         timestamp: bool = False,
+        encrypt: bool = False,
+        age_recipients: Iterable[str] | None = None,
     ):
         self.chdir = Path(chdir).expanduser().absolute() if chdir else None
         self.template_filename = Path(template_filename).expanduser() if template_filename else None
@@ -64,6 +66,8 @@ class FileBackup:
             raise ValueError("tar.zst requires Python 3.14 or newer; use tar or tar.gz")
         self.tar_opt, self.tar_ext = self.FORMATS[format]
         self.timestamp = timestamp
+        self.encrypt = encrypt
+        self.age_recipients = tuple(age_recipients or ())
         # One lock per destination, whether or not each run gets its own stamped name.
         self.lock_filename = Path(str(self.backup_dst) + self.tar_ext + ".lock")
         stamp = f"-{self._stamp()}" if timestamp else ""
