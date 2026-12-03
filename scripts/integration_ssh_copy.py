@@ -84,6 +84,21 @@ def verify(ubuntu, report):
                 expect(f"{label}: staged permissions capped", after == before & source)
 
 
+def header_stanzas(data):
+    """Stub."""
+    return []
+
+
+def recipient_of(identity):
+    """Stub."""
+    return ""
+
+
+def break_checksum(recipient):
+    """Stub."""
+    return recipient
+
+
 def capture(*argv, check=True):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)  # noqa: S603
     if check and result.returncode:
