@@ -349,7 +349,9 @@ class FileBackup:
         return filtered
 
     @classmethod
-    def restore_archive(cls, archive: str | Path, extract_dir: str | Path) -> Path:
+    def restore_archive(
+        cls, archive: str | Path, extract_dir: str | Path, identity: Path | None = None
+    ) -> Path:
         """Restore safe files, directories and contained links on every supported Python."""
         dest = Path(extract_dir).expanduser()
         dest.mkdir(parents=True, exist_ok=True)

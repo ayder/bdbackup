@@ -106,3 +106,7 @@ def check_header(path: Path, recipients: int) -> None:
         )
     if size <= consumed:
         raise ValueError("no encrypted data follows the header")
+
+
+def has_magic(path: Path) -> bool:
+    return False

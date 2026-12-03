@@ -11,12 +11,13 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from bdbackup.age import has_magic
 from bdbackup.backends import BackupError
 from bdbackup.cli import main
 from bdbackup.config import Config, ConfigError
 from bdbackup.filebackup import FileBackup
 from bdbackup.history import History
-from tests.age_fake import MAGIC, OTHER_RECIPIENT, RECIPIENT, AgeFake
+from tests.age_fake import MAGIC, OTHER_RECIPIENT, RECIPIENT, AgeFake, identity_for
 from tests.ssh_copy_fake import Remote
 
 JOB = "notes"
@@ -439,3 +440,114 @@ def test_ssh_copy_sends_only_the_ciphertext(tmp_path, stamped, monkeypatch):
     assert all(content.startswith(MAGIC) for content in remote.files.values())
     assert all(name.endswith(".tar.gz.age") for name in remote.files if "/" in name)
     assert listing(tmp_path / "out") == sorted(["notes.tar.gz.lock", published.name])
+
+
+@pytest.fixture
+def encrypted_archive(tmp_path, age):
+    """An archive made by a run of an encrypted job (member ``data``), and an identity file."""
+    path = make_backup(tmp_path, timestamp=False).backup().path
+    identity = tmp_path / "identity.txt"
+    identity.write_text(identity_for(RECIPIENT))
+    return path, identity
+
+
+def test_decrypt_runs_age_on_a_private_temporary_file_then_extracts_it(
+    tmp_path, age, encrypted_archive
+):
+    archive, identity = encrypted_archive
+    destination = tmp_path / "restores" / "new"
+
+    def observe(argv):
+        target = Path(argv[argv.index("-o") + 1])
+        return {
+            "mode": stat.S_IMODE(target.stat().st_mode),
+            "extracted": sorted(destination.rglob("*")) if destination.exists() else [],
+        }
+
+    age.observe = observe
+    FileBackup.restore_archive(archive, destination, identity=identity)
+
+    argv = age.calls[-1]
+    temporary = Path(argv[argv.index("-o") + 1])
+    assert argv == [
+        "age", "--decrypt", "-i", str(identity), "-o", str(temporary), str(archive),
+    ]
+    assert temporary.parent == destination.parent and temporary.name.startswith(".")
+    # A passphrase prompt needs the terminal: age's stdin and stderr are not captured or closed.
+    assert not {"stdin", "stderr", "stdout", "input", "capture_output"} & age.kwargs[-1].keys()
+    assert age.observed[-1] == {"mode": 0o600, "extracted": []}
+    assert (destination / "data").read_text() == "data"
+    assert listing(destination.parent) == ["new"], "the temporary file is removed"
+
+
+def damage(path, how):
+    data = path.read_bytes()
+    path.write_bytes(data[:-5] if how == "truncated" else data[:-20] + b"X" + data[-19:])
+
+
+DECRYPT_FAILURES = {
+    "wrong-identity": (
+        lambda age, archive, identity: identity.write_text(identity_for("age1" + "q" * 58)),
+        r"age could not decrypt .* \(exit 1\); see its message above",
+    ),
+    "truncated": (
+        lambda age, archive, identity: damage(archive, "truncated"),
+        r"age could not decrypt .* \(exit 1\); see its message above",
+    ),
+    "tampered": (
+        lambda age, archive, identity: damage(archive, "tampered"),
+        r"age could not decrypt .* \(exit 1\); see its message above",
+    ),
+    "age-missing": (
+        lambda age, archive, identity: setattr(age, "missing", True), "Cannot run age",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", DECRYPT_FAILURES)
+def test_a_failed_decryption_extracts_nothing_and_leaves_no_temporary_file(
+    tmp_path, age, encrypted_archive, case
+):
+    archive, identity = encrypted_archive
+    arrange, message = DECRYPT_FAILURES[case]
+    arrange(age, archive, identity)
+    destination = tmp_path / "restores" / "new"
+
+    with pytest.raises(BackupError, match=message):
+        FileBackup.restore_archive(archive, destination, identity=identity)
+
+    assert not destination.exists(), "nothing is extracted when age fails"
+    assert listing(destination.parent) == []
+
+
+def test_a_decrypted_archive_still_goes_through_the_safe_extraction_filter(tmp_path, age):
+    plain = tmp_path / "unsafe.tar"
+    with tarfile.open(plain, "w") as tar:
+        member = tarfile.TarInfo("../evil")
+        tar.addfile(member)
+    archive = tmp_path / "unsafe.tar.age"
+    age(["age", "--encrypt", "-r", RECIPIENT, "-o", str(archive), str(plain)])
+    identity = tmp_path / "identity.txt"
+    identity.write_text(identity_for(RECIPIENT))
+    destination = tmp_path / "restores" / "new"
+
+    with pytest.raises(BackupError, match="Unsafe archive member path"):
+        FileBackup.restore_archive(archive, destination, identity=identity)
+
+    assert not (tmp_path / "restores" / "evil").exists()
+    assert not [name for name in listing(destination.parent) if name.endswith(".tmp")]
+
+
+def test_age_data_is_recognised_by_its_first_bytes_never_by_the_file_name(tmp_path):
+    encrypted = tmp_path / "x.tar.gz"
+    encrypted.write_bytes(MAGIC + b"-> X25519 abc\n--- mac\npayload")
+    plain = tmp_path / "x.tar.age"
+    with tarfile.open(plain, "w") as tar:
+        tar.addfile(tarfile.TarInfo("data"))
+    empty = tmp_path / "empty.age"
+    empty.write_bytes(b"")
+    short = tmp_path / "short"
+    short.write_bytes(MAGIC[:-1])
+
+    assert has_magic(encrypted) is True
+    assert [has_magic(path) for path in (plain, empty, short)] == [False, False, False]
