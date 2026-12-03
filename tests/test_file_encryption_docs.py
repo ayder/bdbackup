@@ -64,6 +64,15 @@ def test_file_guide_lists_the_keys_and_covers_the_encryption_workflow():
         assert term in text, f"the Encryption section of README_FILE must mention {term!r}"
 
 
+def test_file_guide_makes_classic_keys_and_explains_why():
+    section_text = section(FILE_GUIDE, "Encryption")
+    assert "age-keygen -pq=false -o backup-identity.txt" in section_text
+    why = paragraph(section_text, "post-quantum")
+    for term in ("1.3", "age1pq1", "classic", "1.0", "1.1", "future quantum computer"):
+        assert term in why, f"the post-quantum paragraph must mention {term!r}"
+    assert "age-keygen -o backup-identity.txt" not in section_text
+
+
 def test_documented_encryption_example_dry_runs_without_age(tmp_path, monkeypatch):
     snippet = re.search(r"^```toml\n(.*?)^```", section(FILE_GUIDE, "Encryption"), re.M | re.S)
     assert snippet, "the Encryption section must show a complete TOML example"
@@ -101,8 +110,9 @@ def test_example_config_documents_the_encryption_keys_with_a_valid_recipient():
     recipients = re.search(r'^# age_recipients = (\[.*\])$', block, re.M)
     assert recipients, "the file job must show an age_recipients line"
     assert check_settings(True, tomllib.loads(f"r = {recipients[1]}")["r"])
-    for term in ("age-keygen", "identity", "--identity-file", "ciphertext", ".age"):
+    for term in ("age-keygen -pq=false", "identity", "--identity-file", "ciphertext", ".age"):
         assert term in block, f"the file job comments must mention {term!r}"
+    assert "age-keygen -o" not in block
 
 
 @pytest.mark.parametrize(
