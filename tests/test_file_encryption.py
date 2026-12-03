@@ -51,6 +51,12 @@ def recipients(*values):
 
 
 UPPER = RECIPIENT.upper()
+# age 1.3 and newer make post-quantum keys by default: "age1pq1" and 1952 bech32 characters.
+PQ = "age1pq1" + ("qpzry9x8gf2tvdw0s3jn54khce6mua7l" * 62)[:1952]
+PQ_REFUSAL = (
+    "is a post-quantum age key. Post-quantum age keys are not supported yet; "
+    "age-keygen -pq=false makes a classic X25519 key"
+)
 SETTING_CASES = {
     "encrypt-without-recipients": (
         "encrypt=true\n", "encrypt = true requires age_recipients",
@@ -97,6 +103,22 @@ SETTING_CASES = {
         "encrypt=true\n" + recipients(RECIPIENT[:-1] + "b"),
         f"age_recipients entry {RECIPIENT[:-1] + 'b'!r} is not an age X25519 recipient",
     ),
+    "post-quantum": (
+        "encrypt=true\n" + recipients(PQ),
+        f"age_recipients entry {PQ[:20] + '…'!r} {PQ_REFUSAL}",
+    ),
+    "post-quantum-after-a-classic-key": (
+        "encrypt=true\n" + recipients(RECIPIENT, PQ),
+        f"age_recipients entry {PQ[:20] + '…'!r} {PQ_REFUSAL}",
+    ),
+    "post-quantum-prefix-only": (
+        "encrypt=true\n" + recipients("age1pq1abc"),
+        f"age_recipients entry 'age1pq1abc' {PQ_REFUSAL}",
+    ),
+    "age1pq-without-the-last-1": (
+        "encrypt=true\n" + recipients("age1pq"),
+        "age_recipients entry 'age1pq' is not an age X25519 recipient",
+    ),
 }
 
 
@@ -109,6 +131,17 @@ def test_validate_refuses_unsafe_encryption_settings(tmp_path, case):
     assert result.exit_code == 1, result.output
     assert f"Job '{JOB}' (file)" in output, result.output
     assert f"[FAIL] Invalid settings or inaccessible path: {message}" in output, result.output
+
+
+def test_a_post_quantum_recipient_is_refused_without_echoing_the_whole_key(tmp_path, caplog):
+    config = write_config(tmp_path, "encrypt=true\n" + recipients(PQ))
+    result = invoke("run", "-c", config, "-j", JOB)
+    assert result.exit_code == 1, result.output
+    assert f"Job {JOB!r} failed: age_recipients entry {PQ[:20] + '…'!r} {PQ_REFUSAL}" in caplog.text
+    assert PQ not in caplog.text and PQ not in result.output, "a 1959 character key is not echoed"
+    assert not (tmp_path / "out").exists() or not [
+        p for p in (tmp_path / "out").iterdir() if not p.name.endswith(".lock")
+    ], "a refused key must not produce an archive"
 
 
 def test_run_with_recipients_but_no_encrypt_writes_nothing(tmp_path, caplog):
@@ -846,7 +879,7 @@ def test_validate_fails_without_age_and_runs_no_probe(tmp_path, validating, monk
     assert validating.calls == []
 
 
-@pytest.mark.parametrize("printed", ["v1.1.1", "1.0.0", "v1.2.0"])
+@pytest.mark.parametrize("printed", ["v1.1.1", "1.0.0", "v1.2.0", "v1.4.0"])
 def test_validate_accepts_both_forms_of_an_age_version(tmp_path, validating, printed):
     validating.version = printed
     result, lines = validate(tmp_path)
