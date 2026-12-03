@@ -72,7 +72,10 @@ class FileBackup:
         # One lock per destination, whether or not each run gets its own stamped name.
         self.lock_filename = Path(str(self.backup_dst) + self.tar_ext + ".lock")
         stamp = f"-{self._stamp()}" if timestamp else ""
-        self.tar_filename = Path(str(self.backup_dst) + stamp + self.tar_ext)
+        # An encrypted job publishes only the ciphertext, under the same name plus ".age".
+        self.tar_filename = Path(
+            str(self.backup_dst) + stamp + self.tar_ext + (".age" if encrypt else "")
+        )
         if self.backup_dst.is_dir():
             raise IsADirectoryError(f"backup_dst must be a file path: {self.backup_dst}")
         if self.template_filename:

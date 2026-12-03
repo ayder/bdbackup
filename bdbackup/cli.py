@@ -179,6 +179,11 @@ def _dry_run(config: Config, job: Job, incremental: bool) -> None:
         _protect_history(backend, config)
         backend.backup(dry_run=True)
         _echo(f"Dry run; would create: {backend.tar_filename}")
+        if backend.encrypt:
+            _echo(
+                f"Would encrypt to {len(backend.age_recipients)} age recipient(s): "
+                f"{backend.tar_filename}"
+            )
     elif isinstance(backend, MySQLBackup):
         _echo(f"Dry run; would dump {backend.selection()} into {backend.out_dir}")
     elif isinstance(backend, PBM):
