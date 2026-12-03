@@ -1,12 +1,18 @@
 """Encrypting file-job archives to age recipients (spec 19): settings, names, flow, history."""
 
+import stat
+import subprocess
+import tarfile
+from pathlib import Path
+
 import pytest
 from click.testing import CliRunner
 
+from bdbackup.backends import BackupError
 from bdbackup.cli import main
 from bdbackup.config import Config, ConfigError
 from bdbackup.filebackup import FileBackup
-from tests.age_fake import OTHER_RECIPIENT, RECIPIENT
+from tests.age_fake import MAGIC, OTHER_RECIPIENT, RECIPIENT, AgeFake
 
 JOB = "notes"
 BASE = (
@@ -194,3 +200,140 @@ def test_gfs_first_stage_takes_the_stamped_encrypted_job_and_still_needs_timesta
     config.write_text(GFS.replace("{job}", encrypted))
     with pytest.raises(ConfigError, match=r"writes into first stage .*set timestamp = true"):
         Config(config)
+
+
+@pytest.fixture
+def age(monkeypatch):
+    fake = AgeFake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    return fake
+
+
+def make_backup(tmp_path, *, timestamp=True, keys=KEYS):
+    (tmp_path / "input").mkdir(exist_ok=True)
+    (tmp_path / "input" / "data").write_text("data")
+    backup = FileBackup(
+        backup_dst=tmp_path / "out" / "notes", chdir=tmp_path / "input", format="tar.gz",
+        timestamp=timestamp, encrypt=True, age_recipients=keys,
+    )
+    backup.backup_paths = [Path("data")]
+    return backup
+
+
+def listing(directory):
+    return sorted(entry.name for entry in directory.iterdir())
+
+
+def test_age_encrypts_a_verified_staging_tar_and_only_the_ciphertext_is_published(
+    tmp_path, stamped, age
+):
+    out = tmp_path / "out"
+    published = out / f"notes-{STAMP}.tar.gz.age"
+
+    def observe(argv):
+        source, target = Path(argv[-1]), Path(argv[argv.index("-o") + 1])
+        with tarfile.open(source) as tar:
+            members = tar.getnames()
+        return {
+            "members": members,
+            "source_mode": stat.S_IMODE(source.stat().st_mode),
+            "target_mode": stat.S_IMODE(target.stat().st_mode),
+            "published": published.exists(),
+            "listing": listing(out),
+        }
+
+    age.observe = observe
+    result = make_backup(tmp_path).backup()
+
+    argv, = age.calls
+    source, target = Path(argv[-1]), Path(argv[argv.index("-o") + 1])
+    assert argv == [
+        "age", "--encrypt", "-r", RECIPIENT, "-r", OTHER_RECIPIENT, "-o", str(target), str(source),
+    ]
+    assert age.kwargs[0]["stdin"] is subprocess.DEVNULL, "age must not read the terminal"
+    assert source.parent == target.parent == out
+    assert source.name.startswith(f".notes-{STAMP}.tar.gz.") and source.name.endswith(".tmp")
+    assert target.name.startswith(f".notes-{STAMP}.tar.gz.age.") and target.name.endswith(".tmp")
+    during, = age.observed
+    assert during["members"] == ["data"], "age sees the tar that passed verification"
+    assert (during["source_mode"], during["target_mode"]) == (0o600, 0o600)
+    assert not during["published"], "nothing is published before age has finished"
+
+    assert result.path == published
+    assert result.size_bytes == published.stat().st_size
+    assert listing(out) == ["notes.tar.gz.lock", published.name]
+    assert stat.S_IMODE(published.stat().st_mode) == 0o600
+    assert published.read_bytes().startswith(MAGIC)
+    assert not tarfile.is_tarfile(published), "the published file is not a readable tar"
+
+
+def corrupt_staging_tar(monkeypatch):
+    close = tarfile.TarFile.close
+
+    def corrupting(self):
+        close(self)
+        if self.mode == "w":
+            Path(self.name).write_bytes(b"not a tar")
+
+    monkeypatch.setattr(tarfile.TarFile, "close", corrupting)
+
+
+FAILURES = {
+    "tar-verification": (
+        lambda age, monkeypatch, published: corrupt_staging_tar(monkeypatch),
+        "Archive verification failed", 0,
+    ),
+    "age-exit": (
+        lambda age, monkeypatch, published: setattr(age, "returncode", 1)
+        or setattr(age, "stderr", "age: error: recipient is rejected\n"),
+        "age: error: recipient is rejected", 1,
+    ),
+    "age-missing": (
+        lambda age, monkeypatch, published: setattr(age, "missing", True),
+        "Cannot run age", 1,
+    ),
+    "bad-version-line": (
+        lambda age, monkeypatch, published: setattr(age, "magic", b"age-encryption.org/v2\n"),
+        "does not start with the age-encryption.org/v1 line", 1,
+    ),
+    "wrong-stanza-count": (
+        lambda age, monkeypatch, published: setattr(age, "stanzas", 1),
+        "holds 1 X25519 recipient stanza(s), expected 2", 1,
+    ),
+    "no-ciphertext": (
+        lambda age, monkeypatch, published: setattr(age, "payload", False),
+        "no encrypted data follows the header", 1,
+    ),
+    "existing-stamped-name": (
+        lambda age, monkeypatch, published: (
+            published.parent.mkdir(parents=True), published.write_bytes(b"previous")
+        ),
+        "Archive already exists", 1,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", FAILURES)
+def test_every_failure_leaves_no_staging_file_and_publishes_nothing(
+    tmp_path, stamped, age, monkeypatch, case
+):
+    out = tmp_path / "out"
+    published = out / f"notes-{STAMP}.tar.gz.age"
+    arrange, message, age_calls = FAILURES[case]
+    arrange(age, monkeypatch, published)
+
+    with pytest.raises(BackupError, match=message.replace("(", r"\(").replace(")", r"\)")):
+        make_backup(tmp_path).backup()
+
+    assert len(age.calls) == age_calls
+    expected = ["notes.tar.gz.lock"] + ([published.name] if case == "existing-stamped-name" else [])
+    assert listing(out) == expected, "no staging file may remain"
+    if case == "existing-stamped-name":
+        assert published.read_bytes() == b"previous", "a stamped archive is never replaced"
+
+
+def test_an_interrupt_while_age_runs_leaves_no_staging_file(tmp_path, stamped, age):
+    age.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        make_backup(tmp_path).backup()
+    assert listing(tmp_path / "out") == ["notes.tar.gz.lock"]
