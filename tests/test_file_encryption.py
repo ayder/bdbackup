@@ -1,5 +1,8 @@
 """Encrypting file-job archives to age recipients (spec 19): settings, names, flow, history."""
 
+import hashlib
+import json
+import logging
 import stat
 import subprocess
 import tarfile
@@ -12,7 +15,9 @@ from bdbackup.backends import BackupError
 from bdbackup.cli import main
 from bdbackup.config import Config, ConfigError
 from bdbackup.filebackup import FileBackup
+from bdbackup.history import History
 from tests.age_fake import MAGIC, OTHER_RECIPIENT, RECIPIENT, AgeFake
+from tests.ssh_copy_fake import Remote
 
 JOB = "notes"
 BASE = (
@@ -337,3 +342,97 @@ def test_an_interrupt_while_age_runs_leaves_no_staging_file(tmp_path, stamped, a
     with pytest.raises(KeyboardInterrupt):
         make_backup(tmp_path).backup()
     assert listing(tmp_path / "out") == ["notes.tar.gz.lock"]
+
+
+HISTORY = '[history]\ndatabase="state/history.db"\n' + BASE
+ENCRYPTED = "timestamp=true\nencrypt=true\n" + recipients(*KEYS)
+
+
+def only_record(config):
+    records = History(Config(config).history).records()
+    assert len(records) == 1, records
+    return records[0]
+
+
+def test_history_records_the_ciphertext_and_how_to_decrypt_it(tmp_path, stamped, age):
+    config = write_config(tmp_path, ENCRYPTED, base=HISTORY)
+    result = invoke("run", "-c", config, "-j", JOB)
+    published = tmp_path / "out" / f"notes-{STAMP}.tar.gz.age"
+
+    assert result.exit_code == 0, result.output  # the default --verify accepts the .age file
+    record = only_record(config)
+    assert record.status == "success"
+    assert Path(record.path) == published.resolve()
+    assert record.encrypted == 1
+    assert record.checksum == hashlib.sha256(published.read_bytes()).hexdigest()
+    assert record.size_bytes == published.stat().st_size
+    assert json.loads(record.restore_info) == {
+        "kind": "file", "encryption": "age", "recipients": KEYS,
+    }
+
+
+def test_a_plain_job_records_no_encryption(tmp_path, stamped):
+    config = write_config(tmp_path, "timestamp=true\n", base=HISTORY)
+    assert invoke("run", "-c", config, "-j", JOB).exit_code == 0
+    record = only_record(config)
+    assert record.encrypted == 0
+    assert json.loads(record.restore_info) == {"kind": "file"}
+
+
+def test_default_verify_rejects_a_published_file_with_a_damaged_header(
+    tmp_path, stamped, age, monkeypatch, caplog
+):
+    backup = FileBackup.backup
+
+    def damaging(self, **kwargs):
+        result = backup(self, **kwargs)
+        result.path.write_bytes(b"damaged" + result.path.read_bytes())
+        return result
+
+    monkeypatch.setattr(FileBackup, "backup", damaging)
+    config = write_config(tmp_path, ENCRYPTED, base=HISTORY)
+    with caplog.at_level(logging.ERROR):
+        result = invoke("run", "-c", config, "-j", JOB)
+    assert result.exit_code == 1, result.output
+    assert "Archive verification failed" in caplog.text
+    assert "does not start with the age-encryption.org/v1 line" in caplog.text
+    assert only_record(config).status == "failed"
+
+
+@pytest.mark.parametrize(
+    "damage,message",
+    [
+        (lambda data: b"x" + data, "does not start with the age-encryption.org/v1 line"),
+        (lambda data: data[: data.index(b"--- ")], "the header has no MAC line"),
+        (lambda data: data[: data.index(b"--- ") + 49], "no encrypted data follows the header"),
+    ],
+    ids=["version-line", "no-mac-line", "no-data"],
+)
+def test_verify_reads_only_the_header_of_the_published_file(
+    tmp_path, stamped, age, damage, message
+):
+    backup = make_backup(tmp_path)
+    result = backup.backup()
+    assert backup.verify(result).success, "a published .age file passes without the identity"
+
+    result.path.write_bytes(damage(result.path.read_bytes()))
+    with pytest.raises(BackupError, match=f"Archive verification failed for .*: {message}"):
+        backup.verify(result)
+
+
+def test_ssh_copy_sends_only_the_ciphertext(tmp_path, stamped, monkeypatch):
+    remote = Remote()
+    age = AgeFake(fallback=remote)
+    monkeypatch.setattr(subprocess, "run", age)
+    copy = '[notes.copy]\ndestination="ssh://vault/remote/archive"\nmethod="rsync"\n'
+    config = write_config(tmp_path, ENCRYPTED, base=HISTORY, extra=copy)
+
+    result = invoke("run", "-c", config, "-j", JOB)
+
+    published = tmp_path / "out" / f"notes-{STAMP}.tar.gz.age"
+    assert result.exit_code == 0, result.output
+    assert [path.name for _, path, _ in remote.transfers] == [published.name]
+    assert remote.files, "the server received a file"
+    assert all(content.startswith(MAGIC) for content in remote.files.values())
+    assert all(name.endswith(".tar.gz.age") for name in remote.files if "/" in name)
+    assert listing(tmp_path / "out") == sorted(["notes.tar.gz.lock", published.name])
