@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -803,3 +804,116 @@ def test_a_gfs_moved_age_record_is_checked_against_its_ledger_checksum_before_de
     assert "checksum mismatch" in caplog.text
     assert len(decrypt_calls(fake)) == calls, "age never sees a ciphertext that fails its checksum"
     assert not out2.exists()
+
+
+AGE_PATH = "/usr/bin/age"
+
+
+@pytest.fixture
+def validating(age, monkeypatch):
+    """``age`` is installed at AGE_PATH, and everything else is not."""
+    monkeypatch.setattr(shutil, "which", lambda name: AGE_PATH if name == "age" else None)
+    return age
+
+
+def validate(tmp_path, job_lines=ENCRYPTED):
+    config = write_config(tmp_path, job_lines, base=HISTORY)
+    result = invoke("run", "--validate", "-c", config, "-j", JOB)
+    return result, [line for line in result.output.splitlines() if "age" in line.lower()]
+
+
+def test_validate_reports_the_age_binary_its_version_and_every_recipient(tmp_path, validating):
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert f"[OK] Executable: {AGE_PATH}" in lines
+    assert "[OK] age version v1.1.1 (1.0 or newer is required)." in lines
+    for recipient in KEYS:
+        assert f"[OK] age recipient {recipient} is accepted by age." in lines
+    assert validating.calls == [
+        ["age", "--version"],
+        *(["age", "--encrypt", "-r", recipient, "-o", "/dev/null"] for recipient in KEYS),
+    ]
+    for kwargs in validating.kwargs:
+        assert kwargs["input"] == "", "the probe gets empty input, never the terminal"
+        assert kwargs["timeout"] > 0, "a stuck age cannot hang --validate"
+
+
+def test_validate_fails_without_age_and_runs_no_probe(tmp_path, validating, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 1, result.output
+    assert "[FAIL] Required executable 'age' is missing or not executable in PATH." in lines
+    assert validating.calls == []
+
+
+@pytest.mark.parametrize("printed", ["v1.1.1", "1.0.0", "v1.2.0"])
+def test_validate_accepts_both_forms_of_an_age_version(tmp_path, validating, printed):
+    validating.version = printed
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert f"[OK] age version {printed} (1.0 or newer is required)." in lines
+
+
+@pytest.mark.parametrize(
+    "printed,message",
+    [
+        ("v0.2.0", "[FAIL] age version v0.2.0 is older than 1.0; upgrade age."),
+        ("0.9.2", "[FAIL] age version 0.9.2 is older than 1.0; upgrade age."),
+        ("(devel)", "[FAIL] Cannot read the age version from '(devel)'; 1.0 or newer is required."),
+        ("", "[FAIL] Cannot read the age version from ''; 1.0 or newer is required."),
+    ],
+    ids=["v0.2.0", "0.9.2", "devel", "empty"],
+)
+def test_validate_fails_an_old_or_unreadable_age_version(tmp_path, validating, printed, message):
+    validating.version = printed
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 1, result.output
+    assert message in lines
+    assert len(validating.calls) == 1 + len(KEYS), "the recipients are still probed"
+
+
+def test_validate_fails_a_recipient_that_age_rejects_and_checks_the_others(tmp_path, validating):
+    validating.rejected = {OTHER_RECIPIENT}
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 1, result.output
+    assert f"[OK] age recipient {RECIPIENT} is accepted by age." in lines
+    rejected = [
+        line for line in lines
+        if line.startswith(f"[FAIL] age recipient {OTHER_RECIPIENT} is rejected by age (exit 1): ")
+    ]
+    assert len(rejected) == 1 and "invalid checksum" in rejected[0], lines
+
+
+def test_validate_stops_at_an_age_that_does_not_answer(tmp_path, validating):
+    validating.hang = "--version"
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 1, result.output
+    assert any(
+        line.startswith("[FAIL] age --version did not answer within") and "not checked" in line
+        for line in lines
+    ), lines
+    assert validating.calls == [["age", "--version"]]
+
+
+def test_validate_reports_a_recipient_probe_that_does_not_answer(tmp_path, validating):
+    validating.hang = "--encrypt"
+    result, lines = validate(tmp_path)
+    assert result.exit_code == 1, result.output
+    for recipient in KEYS:
+        assert any(
+            line.startswith(f"[FAIL] age recipient {recipient}: age did not answer within")
+            for line in lines
+        ), lines
+
+
+def test_validate_runs_no_age_probe_for_a_plain_job_or_a_malformed_recipient(
+    tmp_path, validating
+):
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "bad").mkdir()
+    plain_result, _ = validate(tmp_path / "plain", "timestamp=true\n")
+    assert plain_result.exit_code == 0, plain_result.output
+    bad_result, _ = validate(tmp_path / "bad", "encrypt=true\n" + recipients(RECIPIENT.upper()))
+    assert bad_result.exit_code == 1, bad_result.output
+    assert "is not an age X25519 recipient" in bad_result.output
+    assert validating.calls == []

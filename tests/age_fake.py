@@ -55,6 +55,9 @@ class AgeFake:
         self.magic = MAGIC
         self.stanzas = None  # X25519 stanzas to write; one per recipient when None
         self.payload = True  # whether encrypted data follows the header
+        self.version = "v1.1.1"  # what ``age --version`` prints
+        self.rejected = set()  # recipients age refuses to parse
+        self.hang = None  # an option ("--version", "--encrypt") whose call never returns
 
     def __call__(self, argv, **kwargs):
         if argv[0] != "age":
@@ -67,15 +70,29 @@ class AgeFake:
             raise FileNotFoundError(2, "No such file or directory", "age")
         if self.interrupt:
             raise KeyboardInterrupt
+        if self.hang in argv:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        if "--version" in argv:
+            return subprocess.CompletedProcess(argv, 0, self.version + "\n", "")
         if "--decrypt" in argv:
             return self._decrypt(argv)
         assert "--encrypt" in argv, f"unexpected age command: {argv}"
-        return self._encrypt(argv)
+        return self._encrypt(argv, kwargs)
 
-    def _encrypt(self, argv):
-        recipients = [argv[i + 1] for i, value in enumerate(argv) if value == "-r"]
-        target = Path(argv[argv.index("-o") + 1])
-        source = Path(argv[-1])
+    def _encrypt(self, argv, kwargs):
+        recipients, target, source = [], None, None  # no source: the plaintext is on stdin
+        options = iter(argv[2:])
+        for option in options:
+            if option == "-r":
+                recipients.append(next(options))
+            elif option == "-o":
+                target = Path(next(options))
+            else:
+                source = Path(option)
+        if self.rejected & set(recipients):
+            return subprocess.CompletedProcess(
+                argv, 1, "", "age: error: failed to parse recipient: invalid checksum\n"
+            )
         if self.observe is not None:
             self.observed.append(self.observe(argv))
         if self.returncode:
@@ -87,7 +104,7 @@ class AgeFake:
             argument = _stanza_argument(recipients[index % len(recipients)])
             header += b"-> X25519 " + argument + b"\n" + b"B" * 43 + b"\n"
         header += b"--- " + b"C" * 43 + b"\n"
-        data = source.read_bytes()
+        data = source.read_bytes() if source else str(kwargs.get("input") or "").encode()
         body = _xor(data) + _tag(data) if self.payload else b""
         target.write_bytes(header + body)
         return subprocess.CompletedProcess(argv, 0, "", "")
